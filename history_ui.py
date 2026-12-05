@@ -197,7 +197,7 @@ def open_history(editor, review_id=None):
                     editor.activate(match.item.id)
                     if revise:
                         item, _, _, doc, _ = row
-                        editor.edit_review(doc, item, item.start, item.end, source_version=match.revision)
+                        editor.edit_review(doc, item, item.start, item.end, base_number=match.number)
 
     table.bind("<<TreeviewSelect>>", show_detail)
     table.bind("<Double-1>", go)

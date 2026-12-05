@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.font import Font, families
 
-from model import Document, Review, current_revision, load_plain, normalize, valid_string, version_number, write_atomic
+from model import Document, Review, current_revision, load_plain, normalize, valid_string, version_number, versions_of, write_atomic
 from paper_menu import PaperMenu
 from word_io import export_docx, load_docx
 from history_ui import open_history, timestamp_label
@@ -25,6 +25,7 @@ PROJECT = ".ireview"
 HERE = Path(__file__).resolve().parent
 FONT_SETTINGS = HERE / "字体设置.json"
 AUTHOR_SETTINGS = HERE / "用户设置.json"
+VERSION_SETTINGS = HERE / "版本设置.json"
 FONT = "Microsoft YaHei UI"
 SERIF = "SimSun"
 LATIN = re.compile(r"[\x20-\x7e\u00a0-\u024f\u1e00-\u1eff][\x20-\x7e\u00a0-\u024f\u0300-\u036f\u1e00-\u1eff]*")
@@ -627,6 +628,12 @@ class Body(tk.Text):
         menu.add_command(label="新增批注", command=self.app.add_review)
         self.add_target_action(menu, "打开此处批注", target, lambda item: self.app.activate(item, focus_note=True))
         self.add_target_action(menu, "查看此处版本", target, lambda item: open_history(self.app, item))
+        self.add_target_action(menu, "使用当前版本", target, self.app.switch_review_version)
+        self.add_target_action(menu, "使用最新版本", target, self.app.use_latest_version)
+        menu.add_command(label="全局使用最新版本", command=self.app.use_latest_globally,
+                         state="normal" if self.app.doc.reviews else "disabled")
+        menu.add_checkbutton(label="全局自动使用最新版本", variable=self.app.auto_latest,
+                             command=self.app.update_auto_latest)
         menu.add_separator()
         self.add_target_action(menu, "应用当前批注", target, self.app.apply_current)
         self.add_target_action(menu, "应用当前批注及其子批注", target, self.app.apply_branch)
@@ -661,6 +668,11 @@ class Editor:
                 self.reviewer = saved_reviewer.strip()
         except (OSError, ValueError):
             pass
+        try:
+            auto_latest = json.loads(VERSION_SETTINGS.read_text(encoding="utf-8")) is True
+        except (OSError, ValueError):
+            auto_latest = False
+        self.auto_latest = tk.BooleanVar(root, value=auto_latest)
         installed = {name for name in families(root) if not name.startswith("@")}
         self.installed_fonts = sorted(installed, key=str.casefold)
         self.default_fonts = (
@@ -1074,6 +1086,8 @@ class Editor:
             self.status.set("已重做。")
 
     def redraw(self, caret=None, reveal=None):
+        if self.auto_latest.get():
+            self.select_latest_globally()
         if caret is None:
             caret = self.body.source("insert")
         top = self.body.source("@0,0")
@@ -1278,7 +1292,7 @@ class Editor:
             box.insert("1.0", value)
             box.configure(state="disabled")
 
-    def edit_review(self, doc, review, start, end, parent=None, source_version=None):
+    def edit_review(self, doc, review, start, end, parent=None, base_number=None):
         window = tk.Toplevel(self.root, bg=CANVAS)
         window.withdraw()
         pending = bool(review and review.needs_review)
@@ -1298,21 +1312,65 @@ class Editor:
         ribbon.pack(fill="x", pady=(0, 12))
         tk.Label(ribbon, text=self.tree_excerpt(doc.text[start:end]), bg=CARD, fg=INK,
                  font=(SERIF, 13), anchor="w").pack(fill="x")
-        source = source_version or review
-        if source:
-            version = "基于所选版本" if source_version else f"当前第 {version_number(review)} 版"
-            tk.Label(ribbon, text=f"{version} · {source.author or '未署名'} · {timestamp_label(source.timestamp)}",
-                     bg=CARD, fg=MUTED, anchor="w").pack(fill="x", pady=(3, 0))
+        revisions = versions_of(review) if review else ()
+        active_number = version_number(review) if review else 0
+        selected_number = base_number or active_number
+        source = revisions[selected_number - 1] if revisions else None
+        editing_base = base_number is not None
+        if review:
+            version_row = tk.Frame(ribbon, bg=CARD)
+            version_row.pack(fill="x", pady=(4, 0))
+            author = " ".join(review.author.split()) or "未署名"
+            short_author = author[:12] + ("…" if len(author) > 12 else "")
+            tk.Label(version_row, text=f"当前第 {active_number} 版 · {short_author}", bg=CARD, fg=MUTED,
+                     anchor="w").pack(side="left", padx=(0, 8))
+            labels = [f"第 {number} 版 · {revision.author or '未署名'} · {timestamp_label(revision.timestamp)}"
+                      for number, revision in enumerate(revisions, start=1)]
+            picker = tk.Button(version_row, text=f"{labels[selected_number - 1]}  ▾", bg=PAPER, fg=INK,
+                               activebackground="#ead0a5", activeforeground=INK, disabledforeground=MUTED,
+                               relief="flat", padx=8, pady=4, anchor="w", width=27,
+                               state="normal" if len(labels) > 1 else "disabled")
+            picker.pack(side="left", fill="x", expand=True)
+            version_menu = PaperMenu(picker, persistent=True, scrollable=True)
+            for number, label in enumerate(labels, start=1):
+                version_menu.add_command(label=label, command=lambda choice=number: select_in_dialog(choice))
+
+            def open_versions():
+                if len(labels) > 1:
+                    version_menu.tk_popup(picker.winfo_rootx(), picker.winfo_rooty() + picker.winfo_height(),
+                                          selected_number - 1)
+
+            picker.configure(command=open_versions)
+            picker.bind("<Down>", self.shortcut(open_versions))
+            picker.bind("<Return>", self.shortcut(open_versions))
+            version_actions = tk.Frame(ribbon, bg=CARD)
+            version_actions.pack(fill="x", pady=(5, 0))
+            version_style = dict(bg=PAPER, fg=INK, activebackground="#ead0a5", activeforeground=INK,
+                                 disabledforeground=MUTED, relief="flat", padx=9, pady=3)
+            use_current = tk.Button(version_actions, text="使用当前版本",
+                                    command=lambda: use_in_dialog(selected_number),
+                                    state="disabled" if self.auto_latest.get() and selected_number != len(revisions)
+                                    else "normal", **version_style)
+            use_current.pack(side="left", padx=(0, 6))
+            tk.Button(version_actions, text="使用最新版本", command=lambda: use_in_dialog(len(revisions)),
+                      **version_style).pack(side="left")
         tk.Label(sheet, text=f"保存时署名为「{self.reviewer}」", bg=PAPER, fg=MUTED,
                  anchor="w").pack(fill="x", pady=(0, 4))
+
+        def hint():
+            if editing_base:
+                return "基于所选版本保存时，会新增一版。"
+            if self.auto_latest.get() and selected_number != len(revisions):
+                return "正在自动使用最新版。可以查阅旧版，或编辑后保存为新版本。"
+            if selected_number != active_number:
+                return "直接保存会切换到所选版本。修改后保存会新增一版。"
+            if review.author == self.reviewer:
+                return "「保存批注」更新你的当前版本，另存为新版本可保留这一版。"
+            return "编辑他人的批注时，保存会新增一版并保留原记录。"
+
         if review:
-            if source_version:
-                save_hint = "基于所选版本保存时，会新增一版。"
-            elif review.author == self.reviewer:
-                save_hint = "「保存批注」更新你的当前版本，另存为新版本可保留这一版。"
-            else:
-                save_hint = "编辑他人的批注时，保存会新增一版并保留原记录。"
-            tk.Label(sheet, text=save_hint, bg=PAPER, fg=MUTED, anchor="w").pack(fill="x", pady=(0, 4))
+            save_hint = tk.Label(sheet, text=hint(), bg=PAPER, fg=MUTED, anchor="w")
+            save_hint.pack(fill="x", pady=(0, 4))
         confirm = tk.BooleanVar(window, value=False)
         if pending:
             self.review_comparison(sheet, review.review_context if review.review_context is not None else "此旧版批注未记录调整前选区。",
@@ -1341,14 +1399,58 @@ class Editor:
         tk.Checkbutton(actions, text="修改留空时删除原文", variable=delete, bg=CANVAS,
                        activebackground=CANVAS, fg=INK).grid(row=0, column=0, sticky="w")
 
-        def save_review(*, pick_range=False, new_version=False):
+        def input_values():
             note, proposal = (normalize(box.get("1.0", "end-1c")) for box in boxes)
+            return note, proposal, delete.get()
+
+        def discard_dialog_changes():
+            if input_values() == (source.note, source.proposal, source.delete_empty) and not confirm.get():
+                return True
+            return messagebox.askokcancel("切换版本", "切换会放弃弹窗中尚未保存的改动。", parent=window)
+
+        def select_in_dialog(number):
+            nonlocal selected_number, source, editing_base
+            if number == selected_number or not discard_dialog_changes():
+                return
+            selected_number = number
+            source = revisions[number - 1]
+            editing_base = False
+            picker.configure(text=f"{labels[number - 1]}  ▾")
+            use_current.configure(state="disabled" if self.auto_latest.get() and number != len(revisions) else "normal")
+            for box, value in zip(boxes, (source.note, source.proposal)):
+                box.delete("1.0", "end")
+                box.insert("1.0", value)
+                box.edit_reset()
+                box.edit_modified(False)
+                style_latin(box, "1.0", value, "latin")
+                box.see("1.0")
+            delete.set(source.delete_empty)
+            confirm.set(False)
+            save_hint.configure(text=hint())
+
+        def use_in_dialog(number):
+            if discard_dialog_changes():
+                window.destroy()
+                self.switch_review_version(review.id, number)
+                self.body.focus_set()
+
+        def save_review(*, pick_range=False, new_version=False):
+            note, proposal, delete_empty = input_values()
             if not valid_string(note) or not valid_string(proposal):
                 messagebox.showerror("无法保存", "输入含有无效字符。", parent=window)
                 return
-            if not (note or proposal or delete.get()):
+            historical = selected_number != active_number
+            edited = source and (note, proposal, delete_empty) != (source.note, source.proposal, source.delete_empty)
+            switch_only = historical and not editing_base and not edited and not new_version
+            if switch_only and self.auto_latest.get():
+                messagebox.showwarning("正在自动使用最新版", "请取消全局自动使用最新版本后再切换到旧版。", parent=window)
+                return
+            if not switch_only and not (note or proposal or delete_empty):
                 if pick_range or new_version:
                     messagebox.showwarning("检查批注内容", "请先保留批注、修改稿或明确的删除建议。", parent=window)
+                    return
+                if historical:
+                    messagebox.showwarning("检查批注内容", "请填写要保存的新版本内容。", parent=window)
                     return
                 if review is not None:
                     self.remember()
@@ -1357,9 +1459,7 @@ class Editor:
                 window.destroy()
                 self.redraw()
                 return
-            unchanged = (review and (note, proposal, delete.get()) == (review.note, review.proposal, review.delete_empty)
-                         and (source_version is None or source_version.draft is review.draft))
-            if unchanged and not new_version and (not confirm.get() or pick_range):
+            if review and not historical and not edited and not new_version and (not confirm.get() or pick_range):
                 window.destroy()
                 if pick_range:
                     self.begin_reanchor(review.id)
@@ -1371,8 +1471,13 @@ class Editor:
             if parent is not None:
                 parent.draft = doc
                 self.expanded.add(parent.id)
-            changed = item.revise(self.reviewer, note, proposal, delete.get(),
-                                  overwrite_own=source_version is None, checkpoint=new_version, base=source_version)
+            if switch_only:
+                item.select_version(selected_number)
+            else:
+                changed = item.revise(self.reviewer, note, proposal, delete_empty,
+                                      overwrite_own=not editing_base and not historical,
+                                      checkpoint=new_version or (historical and edited),
+                                      base=source if historical else None)
             if confirm.get() and not pick_range:
                 item.confirm_context()
             window.destroy()
@@ -1380,7 +1485,9 @@ class Editor:
                 self.begin_reanchor(item.id)
                 return
             self.activate(item.id, reveal=review is not None)
-            if changed:
+            if switch_only:
+                self.status.set(f"已切换到第 {selected_number} 版，署名「{item.author or '未署名'}」。")
+            elif changed:
                 self.status.set(f"已保存第 {version_number(item)} 版，署名「{self.reviewer}」。")
 
         tk.Button(actions, text="保存批注", command=save_review, bg=ACCENT, fg=PAPER,
@@ -1487,17 +1594,53 @@ class Editor:
         self.redraw()
         self.status.set(f"已删除 {count} 条批注，可按 Ctrl+Z 撤销。")
 
-    def switch_review_version(self, review_id, number):
+    def switch_review_version(self, review_id, number=None):
         row = self.locate(review_id)
         if not row:
             return
         item = row[0]
-        if number == version_number(item) or not 1 <= number <= len(item.versions) + 1:
+        latest = len(item.versions) + 1
+        number = version_number(item) if number is None else number
+        if not 1 <= number <= latest:
             return
-        self.remember()
-        item.select_version(number)
-        self.activate(review_id)
-        self.status.set(f"已切换到第 {number} 版，署名「{item.author or '未署名'}」。")
+        if self.auto_latest.get() and number != latest:
+            self.status.set("已开启全局自动使用最新版本。取消勾选后可切换到旧版。")
+            return
+        if number != version_number(item):
+            self.remember()
+            item.select_version(number)
+            self.redraw()
+        self.body.focus_set()
+        self.status.set(f"正在使用第 {number} 版，署名「{item.author or '未署名'}」。")
+
+    def use_latest_version(self, review_id):
+        row = self.locate(review_id)
+        if row:
+            self.switch_review_version(review_id, len(row[0].versions) + 1)
+
+    def select_latest_globally(self):
+        return sum(item.select_version(len(item.versions) + 1) for item, *_ in self.review_rows())
+
+    def use_latest_globally(self):
+        if any(item.active_version is not None for item, *_ in self.review_rows()):
+            self.remember()
+            changed = self.select_latest_globally()
+            self.redraw()
+            self.status.set(f"已将 {changed} 条批注切换到最新版本。")
+        else:
+            self.status.set("文稿中的批注已使用最新版本。")
+
+    def update_auto_latest(self):
+        enabled = self.auto_latest.get()
+        try:
+            write_atomic(VERSION_SETTINGS, json.dumps(enabled) + "\n")
+        except OSError as exc:
+            self.auto_latest.set(not enabled)
+            messagebox.showerror("无法保存版本设置", str(exc), parent=self.root)
+            return
+        if enabled:
+            self.use_latest_globally()
+        self.status.set("已开启全局自动使用最新版本。" if enabled else "已关闭全局自动使用最新版本。")
 
     def before_child_application(self, owner, children):
         if owner is None:
@@ -1764,6 +1907,8 @@ class Editor:
         self.undo.clear()
         self.redo.clear()
         self.last_edit = (None, 0)
+        if self.auto_latest.get():
+            self.select_latest_globally()
         self.body.show()
         self.refresh()
         self.body.focus_set()

@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 from app import Editor
-from history_ui import find_versions, open_history
+from history_ui import find_versions, open_history, timestamp_label
 from model import Document, load_plain, versions_of
 from paper_menu import DISABLED, HOVER, PAPER, PaperMenu
 from word_io import WORD, export_docx, load_docx
@@ -225,6 +225,11 @@ class ModelTests(unittest.TestCase):
 class EditorTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
+        prefs = TemporaryDirectory()
+        self.addCleanup(prefs.cleanup)
+        settings = patch("app.VERSION_SETTINGS", Path(prefs.name, "版本设置.json"))
+        self.version_settings = settings.start()
+        self.addCleanup(settings.stop)
         self.editor = Editor(self.root)
         self.body = self.editor.body
         self.root.geometry("700x560")
@@ -1046,6 +1051,124 @@ class EditorTests(unittest.TestCase):
         self.save_dialog("", "", new_version=True)
         self.assertEqual(len(versions_of(item)), 3)
         self.assertEqual(Document.deserialize(doc.serialize()).get(item.id).versions, item.versions)
+
+    def test_example_versions_preview_and_save_in_edit_dialog(self):
+        app = self.editor
+        app.open_sample()
+        self.assertIn("当前署名旁的下拉框", app.doc.text)
+        item = next(review for review in app.doc.reviews
+                    if app.doc.text[review.start:review.end] == "多人版本实例")
+        original = versions_of(item)
+        second = original[1]
+
+        def open_dialog():
+            app.activate(item.id, focus_note=True)
+            self.root.update()
+            window = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            sheet = window.winfo_children()[1]
+            ribbon = sheet.winfo_children()[0]
+            row = ribbon.winfo_children()[1]
+            picker = next(w for w in row.winfo_children() if isinstance(w, tk.Button))
+            boxes = [w for w in sheet.winfo_children() if isinstance(w, tk.Text)]
+            return window, picker, boxes
+
+        def select(picker, index):
+            picker.invoke()
+            self.root.update()
+            dialog = picker.winfo_toplevel()
+            popup = dialog.paper_popup
+            rows = popup.popup.winfo_children()[0].winfo_children()
+            self.assertEqual(rows[index].cget("bg"), HOVER if popup.entrycget(index, "label") in picker.cget("text") else PAPER)
+            label = rows[index].winfo_children()[0]
+            label.event_generate("<Enter>")
+            self.assertEqual(label.cget("bg"), HOVER)
+            label.event_generate("<ButtonRelease-1>")
+            self.root.update()
+            self.assertIs(dialog.grab_current(), dialog)
+
+        window, picker, boxes = open_dialog()
+        self.assertIn("第 3 版", picker.cget("text"))
+        menu = next(w for w in picker.winfo_children() if isinstance(w, PaperMenu))
+        self.assertEqual(menu.index("end"), 2)
+        self.assertIn(second.author, menu.entrycget(1, "label"))
+        self.assertIn(timestamp_label(second.timestamp), menu.entrycget(1, "label"))
+        select(picker, 1)
+        self.assertEqual([box.get("1.0", "end-1c") for box in boxes], [second.note, second.proposal])
+        self.assertEqual(item.author, original[2].author)
+        boxes[0].insert("end", "临时文字")
+        with patch("app.messagebox.askokcancel", return_value=False) as confirm:
+            select(picker, 0)
+        confirm.assert_called_once()
+        self.assertIn("第 2 版", picker.cget("text"))
+        self.assertTrue(boxes[0].get("1.0", "end-1c").endswith("临时文字"))
+        next(w for w in window.winfo_children()[-1].winfo_children() if w.cget("text") == "取消").invoke()
+        self.assertEqual(versions_of(item), original)
+        self.assertEqual(item.proposal, original[2].proposal)
+
+        window, picker, _ = open_dialog()
+        select(picker, 1)
+        actions = window.winfo_children()[1].winfo_children()[0].winfo_children()[2]
+        next(w for w in actions.winfo_children() if w.cget("text") == "使用当前版本").invoke()
+        self.assertEqual((item.author, item.timestamp, item.proposal), (second.author, second.timestamp, second.proposal))
+        self.assertIs(item.draft, second.draft)
+        self.assertEqual(versions_of(item), original)
+
+        window, picker, _ = open_dialog()
+        self.assertIn("第 2 版", picker.cget("text"))
+        actions = window.winfo_children()[1].winfo_children()[0].winfo_children()[2]
+        next(w for w in actions.winfo_children() if w.cget("text") == "使用最新版本").invoke()
+        self.assertEqual(item.proposal, original[2].proposal)
+
+        app.switch_review_version(item.id, 2)
+        _, picker, _ = open_dialog()
+        select(picker, 2)
+        self.save_dialog("补充意见。", "")
+        self.assertEqual(versions_of(item)[:3], original)
+        self.assertEqual((item.author, item.note), (app.reviewer, "补充意见。" + original[2].note))
+        self.assertEqual(item.draft, original[2].draft)
+        self.assertIsNot(item.draft, original[2].draft)
+
+    def test_global_version_choices_from_context_menu(self):
+        app, body = self.editor, self.body
+        app.open_sample()
+        doc = app.doc
+        item = next(review for review in doc.reviews if doc.text[review.start:review.end] == "多人版本实例")
+        self.assertIn("全局自动使用最新版本", doc.text)
+        app.switch_review_version(item.id, 2)
+        app.set_review_visibility("collapsed")
+        hidden = set(app.hidden_roots)
+
+        def context():
+            with patch.object(PaperMenu, "tk_popup", autospec=True) as popup:
+                body.event_generate("<Button-3>", x=10, y=10)
+            return popup.call_args.args[0]
+
+        menu = context()
+        self.assertEqual(menu.entrycget("使用当前版本", "state"), "disabled")
+        self.assertEqual(menu.entrycget("使用最新版本", "state"), "disabled")
+        menu.invoke("全局使用最新版本")
+        self.assertEqual(item.author, "林舟")
+        self.assertEqual(set(app.hidden_roots), hidden)
+        self.assertFalse(app.auto_latest.get())
+        app.undo_edit()
+        self.assertEqual(app.doc.get(item.id).author, "许宁")
+
+        menu = context()
+        menu.invoke("全局自动使用最新版本")
+        self.assertTrue(app.auto_latest.get())
+        self.assertEqual(self.version_settings.read_text(encoding="utf-8").strip(), "true")
+        self.assertEqual(app.doc.get(item.id).author, "林舟")
+        app.switch_review_version(item.id, 2)
+        self.assertEqual(app.doc.get(item.id).author, "林舟")
+        incoming = Document.deserialize(doc.serialize())
+        incoming.get(item.id).select_version(2)
+        app.set_document(incoming)
+        self.assertEqual(incoming.get(item.id).author, "林舟")
+        context().invoke("全局自动使用最新版本")
+        self.assertFalse(app.auto_latest.get())
+        self.assertEqual(self.version_settings.read_text(encoding="utf-8").strip(), "false")
+        app.switch_review_version(item.id, 2)
+        self.assertEqual(app.doc.get(item.id).author, "许宁")
 
     def test_edit_dialog_keeps_its_footer_visible_at_minimum_size(self):
         app = self.editor
