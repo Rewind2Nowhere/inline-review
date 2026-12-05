@@ -741,11 +741,18 @@ class EditorTests(unittest.TestCase):
         self.root.update()
         self.assertIn("同一排工具栏", app.doc.text)
         self.assertIn("四个菜单靠左", app.doc.text)
-        self.assertIn("四、Word 正文往返。", app.doc.text)
+        self.assertIn("Word 正文往返", app.doc.text)
         self.assertIn("多人版本实例", app.doc.text)
         example_matches = find_versions(app.doc, "许宁", "2026-12-04T00:00:00+08:00", "2026-12-05T23:59:59+08:00")
         self.assertEqual([(match.excerpt, match.number) for match in example_matches], [("多人版本实例", 2)])
-        self.assertTrue(app.doc.text.startswith("雨后河岸"))
+        self.assertTrue(app.doc.text.startswith("行间批注　示例与使用说明"))
+        self.assertEqual(body.source("@0,0"), 0)
+        sections = ("一、操作说明", "二、下划线示例", "三、真实文稿示例", "新闻稿", "文学作品", "会议纪要")
+        positions = [app.doc.text.index(section) for section in sections]
+        self.assertEqual(positions, sorted(positions))
+        for start, stop in zip(positions[3:], (*positions[4:], len(app.doc.text))):
+            self.assertTrue(any(start <= item.start < item.end <= stop for item in app.doc.reviews))
+            self.assertIn("https://", app.doc.text[start:stop])
         self.assertTrue(app.doc.reviews[0].draft.reviews[0].draft.reviews)
         review = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "悬停长文示例")
         markers = {kind: tag for tag, (kind, target) in body.ellipses.items() if target is review}

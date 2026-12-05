@@ -1565,9 +1565,10 @@ class Editor:
         try:
             if path.suffix.lower() == PROJECT:
                 self.set_document(Document.load(path), None if sample else path, "示例文稿" if sample else None)
-                self.status.set("双击下划线显示或隐藏批注，双击行间批注文字可编辑。")
-                if sample and self.doc.reviews:
-                    self.activate(self.doc.reviews[0].id)
+                if sample:
+                    self.status.set("示例从操作说明开始。向下滚动可试用下划线和三类文稿。")
+                else:
+                    self.status.set("双击下划线显示或隐藏批注，双击行间批注文字可编辑。")
             elif path.suffix.lower() in (".txt", ".md"):
                 doc, encoding = load_plain(path)
                 self.set_document(doc, name=path.name)
