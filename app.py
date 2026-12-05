@@ -27,10 +27,13 @@ from history_ui import open_history, timestamp_label
 TITLE = "行间批注"
 PROJECT = ".ireview"
 HERE = Path(__file__).resolve().parent
-FONT_SETTINGS = HERE / "字体设置.json"
-AUTHOR_SETTINGS = HERE / "用户设置.json"
-VERSION_SETTINGS = HERE / "版本设置.json"
-RECOVERY_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "InlineReview" / "Recovery"
+PROFILE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "InlineReview"
+FROZEN = getattr(sys, "frozen", False)
+SETTINGS_DIR = PROFILE_DIR / "Settings" if FROZEN else HERE
+FONT_SETTINGS = SETTINGS_DIR / "字体设置.json"
+AUTHOR_SETTINGS = SETTINGS_DIR / "用户设置.json"
+VERSION_SETTINGS = SETTINGS_DIR / "版本设置.json"
+RECOVERY_DIR = PROFILE_DIR / "Recovery"
 FONT = "Microsoft YaHei UI"
 SERIF = "SimSun"
 LATIN = re.compile(r"[\x20-\x7e\u00a0-\u024f\u1e00-\u1eff][\x20-\x7e\u00a0-\u024f\u0300-\u036f\u1e00-\u1eff]*")
@@ -68,6 +71,11 @@ def measure_mixed(value, chinese, latin):
 def line_spacing_options(gap):
     # Tk puts the odd pixel of spacing2 above a wrapped row.
     return {"spacing1": (gap + 1) // 2, "spacing2": gap, "spacing3": gap // 2}
+
+
+def save_local_settings(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
 def space_body_rows(widget, first, last, fonts, extra):
@@ -1062,7 +1070,7 @@ class Editor:
                 return
             try:
                 prefs = {**dict(zip(("chinese", "latin"), selected)), **layout}
-                write_atomic(FONT_SETTINGS, json.dumps(prefs, ensure_ascii=False, indent=2) + "\n")
+                save_local_settings(FONT_SETTINGS, prefs)
             except OSError as exc:
                 messagebox.showerror("字体设置保存失败", str(exc), parent=window)
                 return
@@ -1350,7 +1358,7 @@ class Editor:
             messagebox.showwarning("检查用户名", "请输入 1 到 40 个字符的单行用户名。", parent=self.root)
             return
         try:
-            write_atomic(AUTHOR_SETTINGS, json.dumps(value, ensure_ascii=False) + "\n")
+            save_local_settings(AUTHOR_SETTINGS, value)
         except OSError as exc:
             messagebox.showerror("用户名保存失败", str(exc), parent=self.root)
             return
@@ -1763,7 +1771,7 @@ class Editor:
     def update_auto_latest(self):
         enabled = self.auto_latest.get()
         try:
-            write_atomic(VERSION_SETTINGS, json.dumps(enabled) + "\n")
+            save_local_settings(VERSION_SETTINGS, enabled)
         except OSError as exc:
             self.auto_latest.set(not enabled)
             messagebox.showerror("无法保存版本设置", str(exc), parent=self.root)
@@ -2163,7 +2171,12 @@ class Editor:
 
     def open_sample(self):
         if self.safe_to_leave():
-            self.load_path(HERE / "示例.ireview", sample=True)
+            sample = HERE / "示例.ireview"
+            if FROZEN:
+                adjacent = Path(sys.executable).resolve().with_name(sample.name)
+                if adjacent.is_file():
+                    sample = adjacent
+            self.load_path(sample, sample=True)
 
     def open_dialog(self):
         path = filedialog.askopenfilename(parent=self.root, title="打开项目或文稿", filetypes=[*FILE_TYPES, WORD_FILE_TYPE])
@@ -2387,6 +2400,7 @@ def main():
     root = tk.Tk()
     editor = Editor(root)
     if len(sys.argv) > 1:
+        root.update()
         root.after_idle(lambda: editor.load_path(Path(sys.argv[1])))
     else:
         root.after_idle(lambda: editor.open_recovery(startup=True))

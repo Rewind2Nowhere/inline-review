@@ -22,6 +22,15 @@ from word_io import WORD, export_docx, load_docx
 
 
 class ModelTests(unittest.TestCase):
+    def test_trial_sample_overlap_matches_the_guide(self):
+        doc = Document.load(Path(__file__).with_name("示例.ireview"))
+        self.assertIn("四、试用反馈", doc.text)
+        first = next(item for item in doc.reviews if item.note.startswith("缩短进度描述。"))
+        second = next(item for item in doc.reviews if item.note.startswith("明确核对对象。"))
+        self.assertEqual(doc.apply([first]), (1, 0))
+        self.assertTrue(second.needs_review)
+        self.assertEqual(doc.text[second.start:second.end], "核对附件")
+
     def test_mcp_stdio_reads_and_stages_suggestions_without_writing_the_project(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

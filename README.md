@@ -1,6 +1,8 @@
-# 行间批注 0.21
+# 行间批注 0.22 试用版
 
 米黄色纸面上的逐行批注编辑器。在桌面「行间批注」文件夹内双击 `启动.pyw`，可直接打开编辑器而不弹出命令行窗口。通过「文件 → 打开示例」阅读操作说明，向下滚动可练习下划线、三级批注和省略号，再查看有来源的新闻稿、文学作品和会议纪要批注。运行环境为 Windows、Python 3.14 和 Tk 8.6。原来的 `启动.cmd` 也可启动，命令窗口会在编辑器打开后退出。
+
+Windows x64 试用包附带运行环境。将 ZIP 完整解压后双击 `行间批注.exe`，再从「文件 → 打开示例」开始。试用包内有 `试用说明.txt`。个人设置、恢复草稿和 MCP 待审批次保存在本机用户目录。
 
 工具栏左侧是「文件、编辑、批注、视图」，右侧是「新增批注、应用当前批注、删除当前批注、批注树」，两组按钮等高。打开、保存和打开示例在「文件」里，下一条待改在「批注」里，也可按 `F7`。
 
@@ -113,6 +115,12 @@ python agent_api.py inspect "文稿.ireview"
 
 ```powershell
 codex mcp add inline_review -- (Get-Command python).Source (Resolve-Path .\mcp_server.py).Path
+```
+
+Windows 试用包内也带有 MCP 程序。在解压目录可用下面的命令注册。用 Codex 试用 MCP 时，可选用其中一种启动方式。
+
+```powershell
+codex mcp add inline_review -- (Resolve-Path .\inline-review-mcp.exe).Path
 ```
 
 1. 先保存 `.ireview`，把项目的绝对路径交给 Codex。它可调用 `read_reviews` 读取已保存的正文、当前批注和文稿状态。练习时可先将「示例」另存一份。
