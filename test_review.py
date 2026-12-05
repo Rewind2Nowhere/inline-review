@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import tkinter as tk
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
+from agent_api import FORMAT as AGENT_FORMAT, inspect_project, prepare_suggestions
 from app import Editor
 from history_ui import find_versions, open_history, timestamp_label
 from model import Document, load_plain, versions_of
@@ -17,6 +19,20 @@ from word_io import WORD, export_docx, load_docx
 
 
 class ModelTests(unittest.TestCase):
+    def test_agent_batch_rejects_stale_or_inexact_targets_without_partial_changes(self):
+        doc = Document("夹着😀的文稿。")
+        view = inspect_project(doc)
+        batch = {"format": AGENT_FORMAT, "base": view["base"], "author": "校对",
+                 "suggestions": [{"start": 2, "end": 3, "original": "😀", "note": "检查符号"},
+                                 {"start": 3, "end": 4, "original": "错", "proposal": "字"}]}
+        with self.assertRaisesRegex(ValueError, "第 2 条建议"):
+            prepare_suggestions(doc, batch)
+        self.assertEqual(doc.reviews, [])
+        doc.replace(0, 1, "改")
+        with self.assertRaisesRegex(ValueError, "重新导出快照"):
+            prepare_suggestions(doc, batch)
+        self.assertEqual(doc.reviews, [])
+
     def test_review_versions_filter_archive_and_reload(self):
         doc = Document("相同下划线和正文。")
         item = doc.add(0, 5)
@@ -1288,6 +1304,47 @@ class EditorTests(unittest.TestCase):
         self.save_dialog("", "", new_version=True)
         self.assertEqual(len(versions_of(item)), 3)
         self.assertEqual(Document.deserialize(doc.serialize()).get(item.id).versions, item.versions)
+
+    def test_example_agent_suggestions_preserve_existing_versions_until_reviewed(self):
+        app = self.editor
+        app.open_sample()
+        self.assertIn("与本地 Agent 交换建议", app.doc.text)
+        before = app.doc.serialize()
+        source = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "多人版本实例")
+        with TemporaryDirectory() as folder:
+            snapshot_path = Path(folder, "审阅快照.json")
+            with patch("app.filedialog.asksaveasfilename", return_value=str(snapshot_path)):
+                app.reviews_menu.invoke("导出 Agent 审阅快照…")
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["format"], AGENT_FORMAT)
+            self.assertEqual(snapshot["text"], app.doc.text)
+            current = next(row for row in snapshot["reviews"] if row["id"] == source.id)
+            note_path = Path(folder, "建议.json")
+            note_path.write_text(json.dumps({
+                "format": AGENT_FORMAT, "base": snapshot["base"], "author": "本地校对",
+                "suggestions": [
+                    {"review_id": current["id"], "start": current["start"], "end": current["end"],
+                     "original": current["original"], "note": "可以用动词开头。", "proposal": "先查看修改说明。"},
+                    {"parent": current["id"], "start": 0, "end": 2,
+                     "original": current["proposal"][:2], "note": "确认语气。"}
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            with patch("app.filedialog.askopenfilename", return_value=str(note_path)):
+                app.reviews_menu.invoke("导入 Agent 建议…")
+            item = app.doc.get(source.id)
+            self.assertEqual(app.doc.text, before["text"])
+            self.assertEqual((item.author, item.proposal), (source.author, source.proposal))
+            self.assertEqual(versions_of(item)[-1].author, "Agent · 本地校对")
+            child = next(child for child in item.draft.reviews if (child.start, child.end) == (0, 2))
+            self.assertEqual(child.note, "确认语气。")
+            self.assertEqual(child.author, "Agent · 本地校对")
+            with patch("app.filedialog.askopenfilename", return_value=str(note_path)), \
+                    patch("app.messagebox.showerror") as error:
+                app.reviews_menu.invoke("导入 Agent 建议…")
+            error.assert_called_once()
+            self.assertEqual(len(versions_of(item)), 4)
+            app.undo_edit()
+            self.assertEqual(app.doc.serialize(), before)
 
     def test_example_versions_preview_and_save_in_edit_dialog(self):
         app = self.editor

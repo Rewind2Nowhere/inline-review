@@ -15,6 +15,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.font import Font, families
 
+from agent_api import inspect_project, prepare_suggestions
 from model import Document, Review, current_revision, load_plain, normalize, valid_string, version_number, versions_of, write_atomic
 from paper_menu import PaperMenu
 from recovery import DRAFT_SUFFIX, Recovery, save_with_backup
@@ -906,6 +907,8 @@ class Editor:
             ("查看当前批注版本…", self.open_current_history, ""),
             ("查找批注与版本…", lambda: open_history(self), ""),
             ("设置用户名…", self.choose_reviewer, ""),
+            ("导出 Agent 审阅快照…", self.export_agent_snapshot, ""),
+            ("导入 Agent 建议…", self.import_agent_suggestions, ""),
             ("批注树与归档", self.open_tree, "Ctrl+L"),
             ("确认新选区", self.confirm_reanchor, "Enter"),
             ("下一条待改", self.next_pending, "F7"), ("上一条待改", lambda: self.next_pending(-1), "Shift+F7"),
@@ -2229,6 +2232,39 @@ class Editor:
             messagebox.showerror("导出失败", str(exc), parent=self.root)
             return
         self.status.set(f"已导出{('含批注的 Word 文稿' if with_comments else '正文')} {path.name}。")
+
+    def export_agent_snapshot(self):
+        default = Path(self.name).stem + "-审阅快照"
+        chosen = filedialog.asksaveasfilename(parent=self.root, title="导出 Agent 审阅快照",
+                                              defaultextension=".json", initialfile=default,
+                                              filetypes=[("Agent 审阅快照", "*.json")])
+        if not chosen:
+            return
+        path = Path(chosen)
+        try:
+            if path.suffix.lower() != ".json":
+                raise ValueError("Agent 审阅快照须使用 .json 扩展名。")
+            write_atomic(path, json.dumps(inspect_project(self.doc), ensure_ascii=False, indent=2) + "\n")
+        except (OSError, ValueError, RecursionError) as exc:
+            messagebox.showerror("导出快照失败", str(exc), parent=self.root)
+            return
+        self.status.set(f"已导出 Agent 审阅快照 {path.name}。")
+
+    def import_agent_suggestions(self):
+        chosen = filedialog.askopenfilename(parent=self.root, title="导入 Agent 建议",
+                                            filetypes=[("Agent 建议", "*.json")])
+        if not chosen:
+            return
+        try:
+            batch = json.loads(Path(chosen).read_text(encoding="utf-8-sig"))
+            updated, author, count = prepare_suggestions(self.doc, batch)
+        except (OSError, ValueError, RecursionError) as exc:
+            messagebox.showerror("无法导入 Agent 建议", str(exc), parent=self.root)
+            return
+        self.remember()
+        self.doc = updated
+        self.redraw()
+        self.status.set(f"已导入 {count} 条「{author}」建议。已有批注的新建议可在版本菜单查看。")
 
     def close(self):
         if self.safe_to_leave():
