@@ -1,0 +1,353 @@
+"""Document, range edits and the versioned project file."""
+
+from dataclasses import dataclass, field
+import codecs
+import json
+import os
+from pathlib import Path
+import tempfile
+from uuid import uuid4
+
+
+FORMAT = "inline-review"
+VERSION = 3
+
+
+def normalize(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+@dataclass
+class Review:
+    id: str
+    start: int
+    end: int
+    note: str = ""
+    proposal: str = ""
+    delete_empty: bool = False
+    draft: "Document | None" = None
+    needs_review: bool = False
+    legacy_parent: str | None = None
+
+    def set_proposal(self, value):
+        if self.draft is not None and value != self.proposal:
+            old = self.proposal
+            start = 0
+            while start < min(len(old), len(value)) and old[start] == value[start]:
+                start += 1
+            end, new_end = len(old), len(value)
+            while end > start and new_end > start and old[end - 1] == value[new_end - 1]:
+                end -= 1
+                new_end -= 1
+            self.draft.replace(start, end, value[start:new_end])
+        self.proposal = value
+
+    @property
+    def ready(self):
+        return bool(self.proposal) or self.delete_empty
+
+    @property
+    def applicable(self):
+        return self.ready and not self.needs_review
+
+
+@dataclass
+class ArchivedReview:
+    id: str
+    parent_id: str | None
+    excerpt: str
+    note: str
+    proposal: str
+    delete_empty: bool
+    reason: str
+    draft: "Document | None" = None
+    needs_review: bool = False
+
+
+@dataclass
+class Document:
+    text: str = ""
+    reviews: list[Review] = field(default_factory=list)
+    archive: list[ArchivedReview] = field(default_factory=list)
+
+    def get(self, review_id):
+        return next((review for review in self.reviews if review.id == review_id), None)
+
+    def tree(self):
+        """Keep older projects' explicit body hierarchy alongside new sibling anchors."""
+        by_id = {item.id: item for item in self.reviews}
+        groups = {}
+        for item in sorted(self.reviews, key=lambda review: (review.start, -review.end)):
+            parent = by_id.get(item.legacy_parent)
+            parent_id = parent.id if parent and parent.start <= item.start < item.end <= parent.end else None
+            groups.setdefault(parent_id, []).append(item)
+        stack = [(item, None, 0) for item in reversed(groups.get(None, []))]
+        while stack:
+            item, parent_id, depth = stack.pop()
+            yield item, parent_id, depth
+            stack.extend((child, item.id, depth + 1) for child in reversed(groups.get(item.id, [])))
+
+    def add(self, start, end):
+        if not 0 <= start < end <= len(self.text):
+            raise ValueError("请先选中一段正文。")
+        matching = [review for review, _, _ in self.tree()
+                    if (review.start, review.end) == (start, end)]
+        if matching:
+            return matching[-1]
+        review = Review(uuid4().hex, start, end)
+        self.reviews.append(review)
+        return review
+
+    def _archive(self, review, parent_id, reason):
+        self.archive.append(ArchivedReview(
+            review.id, parent_id, self.text[review.start:review.end],
+            review.note, review.proposal, review.delete_empty, reason,
+            review.draft, review.needs_review,
+        ))
+
+    def dismiss(self, review_id):
+        for review, parent_id, _ in self.tree():
+            if review.id == review_id:
+                self._archive(review, parent_id, "dismissed")
+                self.reviews.remove(review)
+                return
+
+    def delete_review_tree(self, review_id):
+        review = self.get(review_id)
+        if review is not None:
+            removed = {review_id, *(child.id for child, _ in self.legacy_children(review))}
+            self.reviews = [item for item in self.reviews if item.id not in removed]
+
+    def replace(self, start, end, replacement, applied_id=None):
+        """Rebase intact anchors and archive anchors consumed or cut by the edit."""
+        replacement = normalize(replacement)
+        if "\x00" in replacement:
+            raise ValueError("正文不能包含空字符。")
+        same_text = self.text[start:end] == replacement
+        if applied_id is None and same_text:
+            return 0
+        delta = len(replacement) - (end - start)
+        archive_before = len(self.archive)
+        rows = list(self.tree())
+        survivors = []
+        for review, parent_id, _ in rows:
+            left, right = review.start, review.end
+            if review.id == applied_id:
+                self._archive(review, parent_id, "applied")
+                continue
+            if same_text or right <= start:
+                pass
+            elif left >= end:
+                review.start += delta
+                review.end += delta
+            elif applied_id is not None:
+                if start <= left and right <= end:
+                    self._archive(review, parent_id, "covered")
+                    continue
+                if left <= start and end <= right:
+                    review.end += delta
+                elif left < start:
+                    review.end = start
+                else:
+                    review.start = start + len(replacement)
+                    review.end += delta
+                review.needs_review = True
+            elif left <= start and end <= right and right + delta > left:
+                review.end += delta
+            else:
+                reason = "covered" if applied_id else "anchor-edited"
+                self._archive(review, parent_id, reason)
+                continue
+            survivors.append(review)
+        self.reviews = survivors
+        parents = {review.id: parent_id for review, parent_id, _ in self.tree()}
+        for review in self.reviews:
+            review.legacy_parent = parents.get(review.id)
+        self.text = self.text[:start] + replacement + self.text[end:]
+        return len(self.archive) - archive_before
+
+    def covered_by(self, review):
+        if self.text[review.start:review.end] == review.proposal:
+            return []
+        migrating = {item.id for item, *_ in self.legacy_children(review)} if review.proposal else set()
+        return [item for item in self.reviews if item is not review
+                and item.id not in migrating and review.start <= item.start and item.end <= review.end]
+
+    def legacy_children(self, review):
+        """Older files attached children to the same text layer as their parent."""
+        owners = {review.id}
+        for item, parent, _ in self.tree():
+            if parent in owners:
+                owners.add(item.id)
+                yield item, parent
+
+    def relocate_legacy_children(self, review):
+        if not review.proposal:
+            return []
+        children = list(self.legacy_children(review))
+        mapped = {review.id: (0, len(review.proposal))}
+        same_text = self.text[review.start:review.end] == review.proposal
+        for child, parent in children:
+            begin, end = mapped[parent]
+            if same_text:
+                begin, end = child.start - review.start, child.end - review.start
+            else:
+                excerpt = self.text[child.start:child.end]
+                found = review.proposal.find(excerpt, begin, end)
+                if found >= 0 and review.proposal.find(excerpt, found + 1, end) == -1:
+                    begin, end = found, found + len(excerpt)
+                else:
+                    child.needs_review = True
+            mapped[child.id] = (begin, end)
+            child.start, child.end = review.start + begin, review.start + end
+            if parent == review.id:
+                child.legacy_parent = None
+        return [item for item, _ in children]
+
+    def batch(self, candidates=None):
+        if candidates is None:
+            candidates = self.reviews
+        ready = sorted((review for review in candidates if review.applicable), key=lambda item: (item.start, -item.end))
+        conflicts = set()
+        furthest = None
+        for review in ready:
+            if furthest is not None and review.start < furthest.end:
+                conflicts.update((furthest.id, review.id))
+            if furthest is None or review.end > furthest.end:
+                furthest = review
+        return ([review for review in ready if review.id not in conflicts],
+                [review for review in ready if review.id in conflicts])
+
+    def apply(self, reviews):
+        applied = 0
+        promoted = 0
+        for review in sorted(reviews, key=lambda item: item.start, reverse=True):
+            if not review.applicable or self.get(review.id) is not review:
+                continue
+            legacy = self.relocate_legacy_children(review)
+            if legacy:
+                migrated_ids = {child.id for child in legacy}
+                self.reviews = [item for item in self.reviews if item.id not in migrated_ids]
+            self.replace(review.start, review.end, review.proposal, review.id)
+            applied += 1
+            self.reviews.extend(legacy)
+            promoted += len(legacy)
+            if review.draft:
+                children = review.draft.reviews
+                review.draft.reviews = []
+                for child in children:
+                    child.start += review.start
+                    child.end += review.start
+                self.reviews.extend(children)
+                promoted += len(children)
+        return applied, promoted
+
+    def serialize(self):
+        def record(review):
+            row = vars(review).copy()
+            row.pop("draft")
+            row.pop("legacy_parent", None)
+            if review.draft is not None:
+                row["draft"] = review.draft.serialize()
+            return row
+        return {
+            "format": FORMAT, "version": VERSION, "text": self.text,
+            "reviews": [{**record(review), "parent_id": parent} for review, parent, _ in self.tree()],
+            "archive": [record(review) for review in self.archive],
+        }
+
+    @classmethod
+    def load(cls, path):
+        return cls.deserialize(json.loads(path.read_text(encoding="utf-8-sig")))
+
+    @classmethod
+    def deserialize(cls, data, depth=0):
+        if depth > 60 or not isinstance(data, dict) or data.get("format") != FORMAT or data.get("version") not in (1, 2, VERSION):
+            raise ValueError("项目格式或版本无法识别。")
+        text = data.get("text")
+        records, history = data.get("reviews"), data.get("archive")
+        if (not valid_string(text) or "\r" in text
+                or not isinstance(records, list) or not isinstance(history, list)):
+            raise ValueError("项目缺少有效的正文或批注数据。")
+        doc = cls(text)
+        ids = set()
+        parents = {}
+        for row in records + history:
+            if (not isinstance(row, dict) or not valid_string(row.get("id")) or not row["id"]
+                    or row["id"] in ids or not valid_string(row.get("note"))
+                    or not valid_string(row.get("proposal")) or "\r" in row["proposal"]
+                    or type(row.get("delete_empty")) is not bool
+                    or type(row.get("needs_review", False)) is not bool
+                    or "parent_id" not in row
+                    or (row["parent_id"] is not None and not valid_string(row["parent_id"]))):
+                raise ValueError("项目中的批注内容或标识无效。")
+            ids.add(row["id"])
+
+        def draft_for(row):
+            if "draft" not in row:
+                return None
+            draft = cls.deserialize(row["draft"], depth + 1)
+            if draft.text != row["proposal"]:
+                raise ValueError("修改稿与子批注的正文不一致。")
+            return draft
+
+        for row in records:
+            start, end = row.get("start"), row.get("end")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+                raise ValueError("项目中的批注位置超出正文范围。")
+            doc.reviews.append(Review(row["id"], start, end, row["note"], row["proposal"], row["delete_empty"],
+                                      draft_for(row), row.get("needs_review", False), row["parent_id"]))
+            parents[row["id"]] = row["parent_id"]
+        resolved = {review.id: parent for review, parent, _ in doc.tree()}
+        if resolved != parents:
+            raise ValueError("项目中的批注层级与选区不一致。")
+
+        for row in history:
+            if (not valid_string(row.get("excerpt")) or row.get("reason") not in
+                    ("applied", "covered", "anchor-edited", "dismissed")):
+                raise ValueError("项目中的归档记录无效。")
+            doc.archive.append(ArchivedReview(row["id"], row["parent_id"], row["excerpt"],
+                                               row["note"], row["proposal"], row["delete_empty"], row["reason"],
+                                               draft_for(row), row.get("needs_review", False)))
+        return doc
+
+    def save(self, path):
+        write_atomic(path, json.dumps(self.serialize(), ensure_ascii=False, indent=2) + "\n")
+
+
+def valid_string(value):
+    return isinstance(value, str) and "\x00" not in value and not any(
+        "\ud800" <= char <= "\udfff" for char in value
+    )
+
+
+def load_plain(path):
+    raw = path.read_bytes()
+    encoding = "utf-8-sig"
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        if encoding != "utf-8-sig" or raw.startswith(codecs.BOM_UTF8):
+            raise
+        encoding = "gb18030"
+        text = raw.decode(encoding)
+    if not valid_string(text):
+        raise ValueError("文本包含无法编辑的字符。")
+    return Document(normalize(text)), encoding
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    fd, temp_name = tempfile.mkstemp(prefix=".inline-review-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)

@@ -1,0 +1,791 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import tkinter as tk
+from tkinter import ttk
+from tkinter.font import nametofont
+import unittest
+from unittest.mock import patch
+
+from app import Editor
+from model import Document, load_plain
+from paper_menu import DISABLED, HOVER, PAPER, PaperMenu
+
+
+class ModelTests(unittest.TestCase):
+    def test_legacy_tree_and_overlapping_siblings(self):
+        doc = Document("0123456789abcdef")
+        leaf = doc.add(4, 6)
+        outside = doc.add(12, 15)
+        outer = doc.add(1, 10)
+        middle = doc.add(1, 7)
+        middle.legacy_parent = outer.id
+        leaf.legacy_parent = middle.id
+        crossing = doc.add(3, 11)
+        self.assertEqual([(item.id, parent, depth) for item, parent, depth in doc.tree()], [
+            (outer.id, None, 0), (middle.id, outer.id, 1), (leaf.id, middle.id, 2),
+            (crossing.id, None, 0), (outside.id, None, 0),
+        ])
+        self.assertIs(doc.add(4, 6), leaf)
+        self.assertEqual(Document.deserialize(doc.serialize()).serialize(), doc.serialize())
+
+    def test_rebase_and_archive(self):
+        doc = Document("甲乙丙丁\n😀己庚")
+        parent = doc.add(1, 7)
+        child = doc.add(2, 4)
+        child.legacy_parent = parent.id
+        separate = doc.add(7, 8)
+        doc.replace(1, 1, "前")
+        self.assertEqual((parent.start, parent.end, child.start, child.end), (2, 8, 3, 5))
+        doc.replace(4, 6, "修")
+        self.assertEqual(doc.text, "甲前乙丙修😀己庚")
+        self.assertEqual((parent.start, parent.end, separate.start, separate.end), (2, 7, 7, 8))
+        self.assertEqual(doc.archive[0].excerpt, "丙丁")
+        self.assertEqual(doc.archive[0].parent_id, parent.id)
+
+    def test_batch_keeps_conflicts_and_applies_disjoint(self):
+        doc = Document("甲乙丙丁戊己庚辛")
+        outside = doc.add(0, 5)
+        outside.proposal = "外层"
+        inside = doc.add(2, 4)
+        inside.proposal = "内层"
+        independent = doc.add(6, 8)
+        independent.delete_empty = True
+        ready, conflicts = doc.batch()
+        self.assertEqual(ready, [independent])
+        self.assertEqual(conflicts, [outside, inside])
+        doc.apply(ready)
+        self.assertEqual(doc.text, "甲乙丙丁戊己")
+        doc.apply([inside])
+        self.assertEqual(doc.text, "甲乙内层戊己")
+        self.assertTrue(outside.needs_review)
+        self.assertEqual(doc.batch(), ([], []))
+        doc.apply([outside])
+        self.assertEqual(doc.text, "甲乙内层戊己")
+        outside.needs_review = False
+        doc.apply([outside])
+        self.assertEqual(doc.text, "外层己")
+
+    def test_roundtrip_and_plain_encodings(self):
+        doc = Document("中文😀\n# 标题\n")
+        outer = doc.add(0, 6)
+        outer.note = "批注\n第二行"
+        outer.proposal = "另一段"
+        inner = doc.add(1, 3)
+        inner.legacy_parent = outer.id
+        inner.note = "归档的批注"
+        doc.apply([outer])
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "文稿.ireview")
+            doc.save(path)
+            self.assertEqual(Document.load(path).serialize(), doc.serialize())
+            self.assertEqual(doc.archive[-1].id, outer.id)
+            self.assertTrue(doc.get(inner.id).needs_review)
+            self.assertEqual(doc.text[inner.start:inner.end], "另一段")
+            path = Path(directory, "来源.md")
+            for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32", "gb18030"):
+                path.write_bytes("# 标题\r\n正文\r\n".encode(encoding))
+                self.assertEqual(load_plain(path)[0].text, "# 标题\n正文\n")
+
+    def test_replacement_clips_left_and_right_keeps_outer_and_archives_covered(self):
+        doc = Document("0123456789abcd")
+        left, applied, right, outer, covered, independent = (
+            doc.add(*span) for span in ((0, 6), (3, 8), (5, 10), (1, 11), (4, 7), (11, 13))
+        )
+        for item in doc.reviews:
+            item.proposal = "原修改稿"
+        applied.proposal = "XY"
+        doc.apply([applied])
+        self.assertEqual(doc.text, "012XY89abcd")
+        self.assertEqual([(item.start, item.end, doc.text[item.start:item.end], item.needs_review)
+                          for item in (left, right, outer, independent)], [
+            (0, 3, "012", True), (5, 7, "89", True), (1, 8, "12XY89a", True), (8, 10, "bc", False),
+        ])
+        self.assertEqual({item.id: item.reason for item in doc.archive}, {applied.id: "applied", covered.id: "covered"})
+        self.assertEqual((left.proposal, right.proposal, outer.proposal), ("原修改稿",) * 3)
+        self.assertEqual(doc.batch(), ([independent], []))
+        loaded = Document.deserialize(doc.serialize())
+        self.assertTrue(loaded.get(right.id).needs_review)
+
+
+class EditorTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.editor = Editor(self.root)
+        self.body = self.editor.body
+        self.root.geometry("700x560")
+        self.root.update()
+        self.body.focus_force()
+
+    def tearDown(self):
+        self.root.destroy()
+
+    def save_dialog(self, note, proposal, confirm=False):
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        boxes = [w for panel in dialog.winfo_children() for w in panel.winfo_children() if isinstance(w, tk.Text)]
+        boxes[0].insert("1.0", note)
+        boxes[1].insert("1.0", proposal)
+        if confirm:
+            next(w for panel in dialog.winfo_children() for w in panel.winfo_children()
+                 if isinstance(w, tk.Checkbutton) and "已核对" in w.cget("text")).invoke()
+        buttons = dialog.winfo_children()[-1].winfo_children()
+        next(w for w in buttons if w.cget("text") == "保存批注").invoke()
+        self.root.update()
+
+    def click_underline(self, tag, count=2, start=1000):
+        self.root.update()
+        begin = self.body.tag_ranges(tag)[0]
+        x, y, _, _ = self.body.bbox(begin)
+        for click in range(count):
+            tick = start + click * 90
+            self.body.event_generate("<Button-1>", x=x + 1, y=y + 3, time=tick)
+            self.body.event_generate("<ButtonRelease-1>", x=x + 1, y=y + 3, time=tick + 30)
+
+    def test_body_underline_double_click_hides_and_restores_lines(self):
+        doc = Document("示例正文。")
+        item = doc.add(0, 2)
+        item.note = "意见"
+        self.editor.set_document(doc)
+        tag = f"body_target_{item.id}"
+        self.click_underline(tag, count=1)
+        self.assertTrue(self.body.tag_ranges(f"review_{item.id}"))
+        self.click_underline(tag, start=2000)
+        self.assertFalse(self.body.slots)
+        self.assertTrue(self.body.tag_ranges(tag))
+        self.click_underline(tag, start=3000)
+        self.assertTrue(self.body.tag_ranges(f"review_{item.id}"))
+        self.assertEqual(doc.text, "示例正文。")
+
+    def test_mouse_keyboard_create_apply_undo(self):
+        app, body = self.editor, self.body
+        app.set_document(Document("甲乙丙丁戊己\n下一段😀。"))
+        self.root.update()
+        start, end = body.bbox("1.1"), body.bbox("1.4")
+        body.event_generate("<Button-1>", x=start[0], y=start[1]+3)
+        body.event_generate("<B1-Motion>", x=end[0], y=end[1]+3)
+        body.event_generate("<ButtonRelease-1>", x=end[0], y=end[1]+3)
+        self.assertEqual(body.selection(), (1, 4))
+        body.event_generate("<Control-m>")
+        self.root.update()
+        self.save_dialog("意见", "修改")
+        self.assertEqual(body.get("1.0", "5.0"), "甲乙丙丁戊己\n\t意见\n\t修改\n下一段😀。\n")
+        body.focus_force()
+        body.event_generate("<Control-Return>")
+        self.assertEqual(app.doc.text, "甲乙丙丁戊己\n下一段😀。")
+        body.mark_set("insert", body.tag_ranges(f"review_{app.doc.reviews[0].id}")[0])
+        body.event_generate("<Control-Return>")
+        self.assertEqual(app.doc.text, "甲修改戊己\n下一段😀。")
+        body.event_generate("<Control-z>")
+        self.assertEqual(app.doc.reviews[0].proposal, "修改")
+
+    def test_wrapped_rows_and_clipboard(self):
+        app, body = self.editor, self.body
+        text = "甲😀乙" * 80 + "\n普通段落\n"
+        doc = Document(text)
+        review = doc.add(2, 226)
+        review.note = "意见" * 42
+        review.proposal = "修改" * 42
+        app.set_document(doc)
+        self.assertGreater(len(body.slots), 2)
+        self.assertEqual(len(body.tag_ranges("note")), 2 * len(body.slots))
+        self.assertEqual(len(body.tag_ranges("proposal")), 2 * len(body.slots))
+        self.assertTrue(all(body.source(body.display(i)) == i for i in range(len(text)+1)))
+        body.select_all()
+        body.copy()
+        self.assertEqual(body.clipboard_get().replace("\r\n", "\n"), text)
+        app.set_document(Document(text))
+        self.assertFalse(body.slots)
+        self.assertEqual(body.get("1.0", "end-1c"), text)
+
+    def test_nested_proposal_create_expand_apply_and_save(self):
+        app, body = self.editor, self.body
+        doc = Document("雨后，河岸很湿。")
+        parent = doc.add(0, 8)
+        parent.proposal = "雨后，步道积了水。"
+        app.set_document(doc)
+        _, _, _, mark, _ = body.runs[0]
+        body.tag_add("sel", f"{mark} +3 chars", f"{mark} +5 chars")
+        app.add_review()
+        self.save_dialog("换一个用词", "小径")
+        child = parent.draft.reviews[0]
+        self.assertEqual(doc.text, "雨后，河岸很湿。")
+        self.assertTrue(body.tag_ranges(f"target_{child.id}"))
+        self.assertFalse(body.tag_ranges(f"review_{child.id}"))
+        child.draft = Document(child.proposal)
+        grandchild = child.draft.add(0, 1)
+        grandchild.note = "更深层的批注"
+        app.redraw()
+        self.assertFalse(body.tag_ranges(f"target_{grandchild.id}"))
+        self.click_underline(f"target_{child.id}", count=1)
+        self.assertFalse(body.tag_ranges(f"review_{child.id}"))
+        self.click_underline(f"target_{child.id}", start=2000)
+        self.assertTrue(body.tag_ranges(f"review_{child.id}"))
+        self.assertTrue(body.tag_ranges(f"target_{grandchild.id}"))
+        self.assertFalse(body.tag_ranges(f"review_{grandchild.id}"))
+        self.click_underline(f"target_{child.id}", start=3000)
+        self.assertFalse(body.tag_ranges(f"target_{grandchild.id}"))
+        child.draft = None
+        app.activate(child.id)
+        self.assertTrue(body.tag_ranges(f"target_{child.id}"))
+        with TemporaryDirectory() as folder:
+            path = Path(folder, "文稿.ireview")
+            doc.save(path)
+            self.assertEqual(Document.load(path).serialize(), doc.serialize())
+        app.apply_current(child.id)
+        self.assertEqual(parent.proposal, "雨后，小径积了水。")
+        self.assertEqual(doc.text, "雨后，河岸很湿。")
+        app.activate(parent.id)
+        app.apply_current(parent.id)
+        self.assertEqual(doc.text, "雨后，小径积了水。")
+
+    def test_batch_applies_nested_before_parent(self):
+        app = self.editor
+        doc = Document("旧正文。")
+        parent = doc.add(0, 3)
+        parent.proposal = "修改稿"
+        parent.draft = Document(parent.proposal)
+        parent.draft.add(2, 3).proposal = "版"
+        app.set_document(doc)
+        with patch("app.messagebox.askokcancel", return_value=False):
+            app.apply_all()
+        self.assertEqual(doc.text, "旧正文。")
+        with patch("app.messagebox.askokcancel", return_value=True):
+            app.apply_all()
+        self.assertEqual(doc.text, "修改版。")
+        self.assertEqual(doc.archive[0].draft.archive[0].proposal, "版")
+
+    def test_gutter_numbers_only_manuscript_paragraphs(self):
+        app = self.editor
+        doc = Document("第一段" * 20 + "\n\n第二段\n" + "\n".join(f"段落 {j}" for j in range(3, 85)))
+        review = doc.add(1, 60)
+        review.note = "意见" * 20
+        review.proposal = "新稿"
+        app.set_document(doc)
+        self.root.update()
+
+        def visible_numbers():
+            return [app.gutter.itemcget(item, "text") for item in app.gutter.find_all()
+                    if app.gutter.type(item) == "text"]
+
+        self.assertEqual(visible_numbers()[:2], ["1", "2"])
+        self.assertEqual(app.paragraph_starts[1], doc.text.index("第二段"))
+        app.body.yview_moveto(0.72)
+        self.root.update()
+        self.assertTrue(visible_numbers())
+        self.assertGreater(int(visible_numbers()[0]), 2)
+
+    def test_overlapping_selection_review_and_explicit_confirmation(self):
+        app, body = self.editor, self.body
+        doc = Document("甲乙丙丁戊己庚。")
+        first = doc.add(0, 4)
+        first.proposal = "新句"
+        app.set_document(doc)
+        body.tag_add("sel", body.display(2), body.display(6, "left"))
+        app.add_review()
+        self.save_dialog("意见", "另拟")
+        other = doc.reviews[1]
+        with patch.object(app, "choose_underlined_review") as choose:
+            self.click_underline(f"body_target_{other.id}")
+        self.assertEqual(set(choose.call_args.args[0]), {first.id, other.id})
+        app.activate(first.id)
+        app.apply_current(first.id)
+        self.assertEqual(doc.text, "新句戊己庚。")
+        self.assertTrue(other.needs_review)
+        ranges = body.tag_ranges(f"body_target_{other.id}")
+        self.assertEqual("".join(body.get(start, end) for start, end in zip(ranges[::2], ranges[1::2])), "戊己")
+        self.assertIn("待复核", body.get("1.0", "end"))
+        app.apply_all()
+        self.assertEqual(doc.text, "新句戊己庚。")
+        app.activate(other.id)
+        app.apply_current(other.id)
+        self.save_dialog("", "", confirm=True)
+        self.assertFalse(other.needs_review)
+        app.apply_current(other.id)
+        self.assertEqual(doc.text, "新句另拟庚。")
+
+    def test_batch_keeps_parent_when_child_needs_review(self):
+        app = self.editor
+        doc = Document("旧正文，结尾。")
+        parent = doc.add(0, 3)
+        parent.proposal = "修改稿"
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(0, 1)
+        child.proposal = "终"
+        child.needs_review = True
+        doc.add(4, 6).proposal = "结束"
+        app.set_document(doc)
+        with patch("app.messagebox.askokcancel", return_value=True):
+            app.apply_all()
+        self.assertEqual(doc.text, "旧正文，结束。")
+        self.assertEqual(parent.draft.text, "修改稿")
+        self.assertTrue(child.needs_review)
+
+    def test_right_click_current_promotes_child_without_applying_it(self):
+        app, body = self.editor, self.body
+        doc = Document("起旧词，结尾。")
+        other = doc.add(4, 6)
+        other.proposal = "结束"
+        parent = doc.add(1, 3)
+        parent.note = "父批注"
+        parent.proposal = "一段新稿"
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(2, 4)
+        child.proposal = "改写"
+        child.draft = Document(child.proposal)
+        leaf = child.draft.add(0, 1)
+        leaf.note = "继续修改"
+        app.set_document(doc)
+        app.activate(other.id)
+        self.root.update()
+        note = body.tag_ranges(f"review_{parent.id}")[0]
+        body.see(note)
+        self.root.update()
+        x, y, _, _ = body.bbox(note)
+        with patch.object(PaperMenu, "tk_popup", autospec=True) as popup:
+            body.event_generate("<Button-3>", x=x + 1, y=y + 3)
+            menu = popup.call_args.args[0]
+            commands = {menu.entrycget(index, "label"): index for index in range(menu.index("end") + 1)
+                        if menu.type(index) == "command"}
+            self.assertTrue({"应用当前批注", "应用当前批注及其子批注", "应用所有一级批注",
+                             "应用所有一级批注及其子批注"}.issubset(commands))
+            menu.invoke(commands["应用当前批注"])
+        self.assertEqual(doc.text, "起一段新稿，结尾。")
+        self.assertEqual(doc.text[child.start:child.end], "新稿")
+        self.assertIs(doc.get(child.id), child)
+        self.assertEqual(child.draft.reviews[0].id, leaf.id)
+        self.assertIsNotNone(doc.get(other.id))
+        self.assertEqual(Document.deserialize(doc.serialize()).serialize(), doc.serialize())
+        app.undo_edit()
+        self.assertEqual(app.doc.text, "起旧词，结尾。")
+        self.assertEqual(app.doc.get(parent.id).draft.get(child.id).id, child.id)
+
+    def test_all_first_level_preserves_suggestions_then_branch_applies_selected_only(self):
+        app = self.editor
+        doc = Document("旧词，结尾。")
+        first = doc.add(0, 2)
+        first.proposal = "新稿"
+        first.draft = Document(first.proposal)
+        child = first.draft.add(1, 2)
+        child.proposal = "句"
+        child.draft = Document(child.proposal)
+        child.draft.add(0, 1).proposal = "段"
+        doc.add(3, 5).proposal = "结束"
+        app.set_document(doc)
+        with patch("app.messagebox.askokcancel", return_value=True):
+            app.apply_all(include_children=False)
+            self.assertEqual(doc.text, "新稿，结束。")
+            self.assertIs(doc.get(child.id), child)
+            unrelated = doc.add(3, 5)
+            unrelated.proposal = "此处不应改变"
+            app.apply_branch(child.id)
+        self.assertEqual(doc.text, "新段，结束。")
+        self.assertIs(doc.get(unrelated.id), unrelated)
+
+    def test_context_open_location_and_recursive_delete(self):
+        app, body = self.editor, self.body
+        doc = Document("第一处，第二处。")
+        parent = doc.add(0, 3)
+        parent.note = "父批注"
+        parent.proposal = "改写"
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(0, 1)
+        child.proposal = "修订"
+        child.draft = Document(child.proposal)
+        child.draft.add(1, 2).note = "孙批注"
+        legacy = doc.add(1, 2)
+        legacy.legacy_parent = parent.id
+        other = doc.add(4, 7)
+        other.note = "另一个批注"
+        app.set_document(doc)
+        app.activate(parent.id)
+        self.root.update()
+
+        def menu_at(x, y):
+            with patch.object(PaperMenu, "tk_popup", autospec=True) as popup:
+                body.event_generate("<Button-3>", x=x, y=y)
+            menu = popup.call_args.args[0]
+            entries = {menu.entrycget(i, "label"): i for i in range(menu.index("end") + 1)
+                       if menu.type(i) == "command"}
+            return menu, entries
+
+        x, y, _, _ = body.bbox(body.display(parent.start))
+        blank, commands = menu_at(body.winfo_width() - 8, y + 3)
+        self.assertEqual(blank.entrycget(commands["打开此处批注"], "state"), "disabled")
+        underlined, commands = menu_at(x + 1, y + 3)
+        for label in ("打开此处批注", "应用当前批注", "应用当前批注及其子批注", "删除当前批注"):
+            self.assertEqual(underlined.entrycget(commands[label], "state"), "disabled")
+        anchor = body.tag_ranges(f"target_{child.id}")[0]
+        body.see(anchor)
+        self.root.update()
+        cx, cy, _, _ = body.bbox(anchor)
+        underlined, commands = menu_at(cx + 1, cy + 3)
+        self.assertEqual(underlined.entrycget(commands["删除当前批注"], "state"), "disabled")
+        note = body.tag_ranges(f"review_{parent.id}")[0]
+        body.see(note)
+        self.root.update()
+        nx, ny, _, _ = body.bbox(note)
+        menu, commands = menu_at(nx + 1, ny + 3)
+        self.assertEqual(menu.entrycget(commands["打开此处批注"], "state"), "normal")
+        menu.invoke(commands["删除当前批注"])
+        self.assertEqual(doc.text, "第一处，第二处。")
+        self.assertEqual([item.id for item, *_ in app.review_rows()], [other.id])
+        self.assertFalse(doc.archive)
+        app.undo_edit()
+        self.assertEqual(sum(1 for _ in app.review_rows()), 5)
+        self.root.update()
+        menu, commands = menu_at(x + 1, y + 3)
+        with patch("app.messagebox.askokcancel", return_value=False):
+            menu.invoke(commands["删除所有批注"])
+        self.assertEqual(sum(1 for _ in app.review_rows()), 5)
+        with patch("app.messagebox.askokcancel", return_value=True):
+            menu.invoke(commands["删除所有批注"])
+        self.assertFalse(app.doc.reviews)
+        self.assertEqual(app.doc.text, "第一处，第二处。")
+        app.undo_edit()
+        self.assertEqual(sum(1 for _ in app.review_rows()), 5)
+
+    def test_global_visibility_menus_preserve_document_and_anchors(self):
+        app, body = self.editor, self.body
+        doc = Document("正文标题，正文结束。")
+        parent = doc.add(0, 4)
+        parent.proposal = "修改后的标题"
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(0, 2)
+        child.proposal = "修正"
+        child.draft = Document(child.proposal)
+        grandchild = child.draft.add(0, 1)
+        grandchild.note = "三级意见"
+        legacy = doc.add(1, 2)
+        legacy.note = "旧版锚点"
+        legacy.legacy_parent = parent.id
+        app.set_document(doc)
+        before = doc.serialize()
+        self.root.update()
+        view = app.toolbar_menus["视图"]
+        self.assertEqual(app.reviews_menu.entrycget("删除当前批注", "state"), "disabled")
+        app.activate(parent.id)
+        self.assertEqual(app.reviews_menu.entrycget("删除当前批注", "state"), "disabled")
+        body.mark_set("insert", body.tag_ranges(f"review_{parent.id}")[0])
+        # The first characters of this proposal are underlined for its child.
+        self.assertEqual(app.reviews_menu.entrycget("删除当前批注", "state"), "disabled")
+        body.mark_set("insert", f"{body.tag_ranges(f'review_{parent.id}')[0]} +2 chars")
+        self.assertEqual(app.reviews_menu.entrycget("删除当前批注", "state"), "normal")
+
+        view.invoke("显示所有批注")
+        for item in (parent, child, grandchild, legacy):
+            self.assertTrue(body.tag_ranges(f"review_{item.id}"))
+        view.invoke("折叠所有批注")
+        self.assertFalse(body.slots)
+        self.assertTrue(body.tag_ranges(f"body_target_{parent.id}"))
+        self.assertIn("正文标题", body.get("1.0", "end-1c"))
+
+        self.root.update()
+        x, y, _, _ = body.bbox(body.display(parent.start))
+        with patch.object(PaperMenu, "tk_popup", autospec=True) as popup:
+            body.event_generate("<Button-3>", x=x + 1, y=y + 3)
+        menu = popup.call_args.args[0]
+        menu.invoke("显示一级批注")
+        self.assertTrue(body.tag_ranges(f"review_{parent.id}"))
+        self.assertTrue(body.tag_ranges(f"target_{child.id}"))
+        self.assertFalse(body.tag_ranges(f"review_{child.id}"))
+        self.assertFalse(body.tag_ranges(f"target_{grandchild.id}"))
+        self.assertEqual(doc.serialize(), before)
+        self.assertFalse(app.undo)
+
+    def test_font_picker_and_mixed_script_roundtrip(self):
+        app, body = self.editor, self.body
+        text = "汉字繁體 𠀀 Café e\u0301 ñ Ελληνικά Кириллица かな 한글 ∑ 😀 尾"
+        doc = Document(text)
+        review = doc.add(0, 2)
+        review.note = "Notes: Café かな"
+        review.proposal = "修改 English 😀"
+        app.set_document(doc)
+        self.assertIn("latin_body", body.tag_names(body.display(text.index("Café"))))
+        self.assertNotIn("latin_body", body.tag_names(body.display(text.index("Ε"))))
+        self.assertTrue(body.tag_ranges("latin_annotation"))
+        self.assertTrue(all(body.source(body.display(i)) == i for i in range(len(text) + 1)))
+        body.select_all()
+        body.copy()
+        self.assertEqual(body.clipboard_get(), text)
+
+        with TemporaryDirectory() as folder:
+            prefs = Path(folder, "fonts.json")
+            with patch("app.FONT_SETTINGS", prefs):
+                app.choose_fonts()
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+                pane = dialog.winfo_children()[0]
+                pickers = [w for w in pane.winfo_children() if isinstance(w, ttk.Combobox)]
+                selected = tuple(picker.cget("values")[i] for i, picker in enumerate(pickers))
+                for picker, value in zip(pickers, selected):
+                    picker.set(value)
+                spinboxes = [w for w in pane.winfo_children() if isinstance(w, ttk.Spinbox)]
+                for spinbox, value in zip(spinboxes, (20, 12, 8)):
+                    spinbox.set(value)
+                frame = next(w for w in pane.winfo_children() if any(isinstance(child, tk.Text)
+                                                                      for child in w.winfo_children()))
+                preview = next(w for w in frame.winfo_children() if isinstance(w, tk.Text))
+                self.assertEqual(nametofont(preview.cget("font"), root=self.root).cget("size"), 20)
+                self.assertEqual(nametofont(preview.tag_cget("note", "font"), root=self.root).cget("size"), 12)
+                self.assertEqual(int(preview.cget("spacing2")), 8)
+                self.assertEqual(app.writing_fonts[15][0].cget("size"), 15)
+                actions = pane.winfo_children()[-1]
+                next(w for w in actions.winfo_children() if w.cget("text") == "保存设置").invoke()
+                self.assertEqual(app.selected_fonts, selected)
+                self.assertTrue(prefs.exists())
+                self.assertEqual(tuple(font.cget("family") for font in app.writing_fonts[15]), selected)
+                reopened = Editor(self.root)
+                self.assertEqual(reopened.selected_fonts, selected)
+                self.assertEqual(reopened.type_layout, {"body_size": 20, "annotation_size": 12, "line_spacing": 8})
+                self.assertEqual(reopened.writing_fonts[15][0].cget("size"), 20)
+                self.assertEqual(reopened.writing_fonts[11][0].cget("size"), 12)
+                self.assertEqual(int(reopened.body.cget("spacing2")), 8)
+            path = Path(folder, "文稿.ireview")
+            doc.save(path)
+            self.assertEqual(Document.load(path).serialize(), doc.serialize())
+
+    def test_toolbar_targets_caret_in_review_text_only(self):
+        app, body = self.editor, self.body
+        doc = Document("旧文字，另一个标记。")
+        parent = doc.add(0, 3)
+        parent.note = "父级意见"
+        parent.proposal = "改写正文"
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(0, 2)
+        child.note = "子级意见"
+        child.proposal = "修改"
+        other = doc.add(4, 8)
+        other.proposal = "另改"
+        app.set_document(doc)
+        app.activate(other.id)
+
+        def check_caret(index, expected):
+            body.mark_set("insert", index)
+            self.assertEqual(body.caret_review_id(), expected)
+            state = "normal" if expected else "disabled"
+            self.assertEqual(app.caret_apply.cget("state"), state)
+            self.assertEqual(app.caret_delete.cget("state"), state)
+
+        check_caret(body.display(0), None)
+        self.root.update()
+        child_anchor = body.tag_ranges(f"target_{child.id}")[0]
+        body.see(child_anchor)
+        self.root.update()
+        x, y, _, _ = body.bbox(child_anchor)
+        body.event_generate("<Button-1>", x=x + 1, y=y + 3)
+        body.event_generate("<ButtonRelease-1>", x=x + 1, y=y + 3)
+        self.assertEqual(app.caret_apply.cget("state"), "disabled")
+        check_caret(child_anchor, None)
+        parent_note = body.tag_ranges(f"review_{parent.id}")[0]
+        body.see(parent_note)
+        self.root.update()
+        x, y, _, _ = body.bbox(parent_note)
+        body.event_generate("<Button-1>", x=x + 1, y=y + 3)
+        body.event_generate("<ButtonRelease-1>", x=x + 1, y=y + 3)
+        self.assertEqual(app.caret_delete.cget("state"), "normal")
+        parent_proposal = next(mark for item, _, _, mark, _ in body.runs if item is parent)
+        check_caret(f"{parent_proposal} + 2 chars", parent.id)
+        with patch.object(app, "apply_current") as apply:
+            app.caret_apply.invoke()
+        apply.assert_called_once_with(parent.id)
+
+        app.activate(child.id)
+        child_note = body.tag_ranges(f"review_{child.id}")[0]
+        check_caret(child_note, child.id)
+        app.caret_delete.invoke()
+        self.assertIsNone(parent.draft.get(child.id))
+        self.assertIs(doc.get(parent.id), parent)
+        self.assertIs(doc.get(other.id), other)
+
+    def test_previews_align_and_clip_at_neighbor_and_page_edge(self):
+        app, body = self.editor, self.body
+        doc = Document("一" * 100)
+        app.set_document(doc)
+        self.root.update()
+        row_end = body.source(body.index("1.0 +1 display lines display linestart"))
+        first = doc.add(4, 7)
+        first.note = "很长的前一条批注" * 10
+        first.proposal = "前一条修改" * 10
+        second = doc.add(14, 18)
+        second.note = "后一条"
+        second.proposal = "后改"
+        edge = doc.add(row_end - 2, row_end)
+        edge.note = "靠右的长批注" * 20
+        edge.proposal = "靠右的长修改" * 20
+        app.redraw()
+        self.root.update()
+
+        def note_range(item):
+            return body.tag_ranges(f"review_{item.id}")[:2]
+
+        a, b = note_range(first)
+        c, d = note_range(second)
+        e, f = note_range(edge)
+        self.assertTrue(body.compare(a, "==", f"{c} linestart + 1 chars"))
+        self.assertEqual(body.bbox(a)[0], body.bbox(body.display(first.start))[0])
+        self.assertLessEqual(abs(body.bbox(c)[0] - body.bbox(body.display(second.start))[0]), 2)
+        self.assertEqual(body.bbox(a)[1], body.bbox(c)[1])
+        self.assertTrue(body.get(a, b).endswith("…"))
+        self.assertEqual(body.get(c, d), "后一条")
+        self.assertTrue(body.get(e, f).endswith("…"))
+        end_box = body.bbox(f"{f} -1 chars")
+        self.assertLess(end_box[0] + end_box[2], body.winfo_width() - int(body.cget("padx")))
+        self.assertEqual(len(body.slots), 1)
+
+    def test_wrapped_anchor_previews_only_continue_when_content_remains(self):
+        app, body = self.editor, self.body
+        doc = Document("一" * 100 + "\n后续段落")
+        app.set_document(doc)
+        self.root.update()
+        row_end = body.source(body.index("1.0 +1 display lines display linestart"))
+        review = doc.add(15, row_end + 8)
+        review.note, review.proposal = "短注", "短改"
+        app.redraw()
+        self.root.update()
+        self.assertEqual(len(body.slots), 1)
+        self.assertEqual(len(body.tag_ranges("note")), 2)
+        self.assertEqual(len(body.tag_ranges("proposal")), 2)
+        original = "很长的修改稿" * 25
+        review.proposal = original
+        app.redraw()
+        self.root.update()
+        self.assertEqual(len(body.slots), 2)
+        self.assertEqual(len(body.tag_ranges("note")), 2)
+        self.assertEqual(len(body.tag_ranges("proposal")), 4)
+        self.assertEqual(review.proposal, original)
+        spans = sorted((start, end) for item, start, end, _, _ in body.runs if item is review)
+        self.assertEqual(spans[0][1], spans[1][0])
+
+    def test_sample_ellipsis_hover_shows_full_text_without_reflow(self):
+        app, body = self.editor, self.body
+        self.assertFalse(self.root.cget("menu"))
+        self.assertEqual(list(app.toolbar_menus), ["文件", "编辑", "批注", "视图"])
+        for menu in app.toolbar_menus.values():
+            self.assertEqual(menu.master.winfo_parent(), str(app.toolbar_menus_frame))
+            self.assertTrue(menu.master.cget("command"))
+        app.toolbar_menus["文件"].invoke("打开示例")
+        self.root.update()
+        self.assertIn("同一排工具栏", app.doc.text)
+        self.assertIn("四个菜单靠左", app.doc.text)
+        self.assertTrue(app.doc.text.startswith("雨后河岸"))
+        self.assertTrue(app.doc.reviews[0].draft.reviews[0].draft.reviews)
+        review = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "悬停长文示例")
+        markers = {kind: tag for tag, (kind, target) in body.ellipses.items() if target is review}
+        self.assertEqual(set(markers), {"note", "proposal"})
+        layout = body.get("1.0", "end-1c")
+        slots = list(body.slots)
+        body.focus_force()
+
+        def current_menu_state(index):
+            body.see(index)
+            self.root.update()
+            x, y, _, _ = body.bbox(index)
+            with patch.object(PaperMenu, "tk_popup", autospec=True) as popup:
+                body.event_generate("<Button-3>", x=x + 1, y=y + 3)
+            menu = popup.call_args.args[0]
+            return {menu.entrycget(label, "state") for label in
+                    ("打开此处批注", "应用当前批注", "删除当前批注")}
+
+        self.assertEqual(current_menu_state(body.tag_ranges(f"body_target_{review.id}")[0]), {"disabled"})
+        self.assertEqual(current_menu_state(body.tag_ranges(markers["note"])[0]), {"normal"})
+
+        for kind, value in (("note", review.note), ("proposal", review.proposal)):
+            marker = body.tag_ranges(markers[kind])[0]
+            body.see(marker)
+            self.root.update()
+            x, y, _, _ = body.bbox(marker)
+            body.event_generate("<Motion>", x=x + 1, y=y + 3)
+            ready = tk.BooleanVar(self.root, False)
+            self.root.after(290, lambda: ready.set(True))
+            self.root.wait_variable(ready)
+            self.assertIsNotNone(body.hover_popup)
+            self.assertEqual(body.hover_text.get("1.0", "end-1c"), value)
+            self.assertEqual(body.get("1.0", "end-1c"), layout)
+            self.assertEqual(body.slots, slots)
+            body.event_generate("<Motion>", x=1, y=y + 3)
+            self.assertIsNone(body.hover_popup)
+
+        marker = body.tag_ranges(markers["proposal"])[0]
+        x, y, _, _ = body.bbox(marker)
+        for moment in (1000, 1090):
+            body.event_generate("<Button-1>", x=x + 1, y=y + 3, time=moment)
+            body.event_generate("<ButtonRelease-1>", x=x + 1, y=y + 3, time=moment + 25)
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        boxes = [w for panel in dialog.winfo_children() for w in panel.winfo_children() if isinstance(w, tk.Text)]
+        self.assertEqual(boxes[1].get("1.0", "end-1c"), review.proposal)
+
+    def test_toolbar_groups_share_height_and_align_to_edges(self):
+        app = self.editor
+        menus = [menu.master for menu in app.toolbar_menus.values()]
+        actions = app.caret_apply.master.winfo_children()
+        for width in (690, 1100):
+            self.root.geometry(f"{width}x560")
+            self.root.update()
+            self.assertEqual(len({control.winfo_height() for control in (*menus, *actions)}), 1)
+            self.assertEqual(len({control.winfo_rooty() for control in (*menus, *actions)}), 1)
+            self.assertLess(menus[-1].winfo_rootx() + menus[-1].winfo_width(), actions[0].winfo_rootx())
+            left = menus[0].winfo_rootx() - self.root.winfo_rootx()
+            right = self.root.winfo_rootx() + self.root.winfo_width() - actions[-1].winfo_rootx() - actions[-1].winfo_width()
+            self.assertEqual(left, right)
+            self.assertTrue(all(control.winfo_width() == control.winfo_reqwidth() for control in (*menus, *actions)))
+
+    def test_popup_palette_hover_and_disabled_state(self):
+        app, body = self.editor, self.body
+        app.toolbar_menus["文件"].invoke("打开示例")
+        self.root.update()
+        self.assertIn("米黄色菜单里的浅棕色高亮", app.doc.text)
+        self.assertIn("保存项目」生成 .ireview", app.doc.text)
+
+        def labels(menu):
+            panel = menu.popup.winfo_children()[0]
+            self.assertEqual(panel.cget("bg"), PAPER)
+            return {child.winfo_children()[0].cget("text"): child.winfo_children()[0]
+                    for child in panel.winfo_children() if child.winfo_children()}
+
+        menu = app.toolbar_menus["视图"]
+        menu.master.invoke()
+        self.root.update()
+        self.assertTrue(menu.popup.winfo_ismapped())
+        item = labels(menu)["折叠所有批注"]
+        item.event_generate("<Enter>")
+        self.assertEqual(item.cget("bg"), HOVER)
+        item.event_generate("<ButtonRelease-1>")
+        self.assertIsNone(menu.popup)
+        self.assertFalse(body.slots)
+
+        body.event_generate("<Button-3>", x=2, y=2)
+        self.root.update()
+        context = self.root.paper_popup
+        disabled = labels(context)["打开此处批注"]
+        self.assertEqual(disabled.cget("fg"), DISABLED)
+        disabled.event_generate("<Enter>")
+        disabled.event_generate("<ButtonRelease-1>")
+        self.assertEqual(disabled.cget("bg"), PAPER)
+        self.assertIsNotNone(context.popup)
+        context.popup.event_generate("<Escape>")
+        self.assertIsNone(self.root.paper_popup)
+
+    def test_plain_and_markdown_import_save_project_and_export_body(self):
+        app = self.editor
+        with TemporaryDirectory() as folder:
+            for suffix in ("txt", "md"):
+                content = "# 示例\n正文 ABC\n"
+                original = Path(folder, f"原稿.{suffix}")
+                original.write_text(content, encoding="utf-8", newline="\n")
+                app.load_path(original)
+                review = app.doc.add(0, 4)
+                review.note = "这条批注只写进项目"
+                project = Path(folder, f"保存-{suffix}.ireview")
+                with patch("app.filedialog.asksaveasfilename", return_value=str(project)) as dialog:
+                    self.assertTrue(app.save())
+                    self.assertEqual(dialog.call_args.kwargs["defaultextension"], ".ireview")
+                saved = Document.load(project)
+                self.assertEqual(saved.text, content)
+                self.assertEqual(saved.reviews[0].note, review.note)
+                exported = Path(folder, f"导出.{suffix}")
+                with patch("app.filedialog.asksaveasfilename", return_value=str(exported)):
+                    app.export()
+                self.assertEqual(exported.read_text(encoding="utf-8"), content)
+                self.assertEqual(original.read_text(encoding="utf-8"), content)
+
+
+if __name__ == "__main__":
+    unittest.main()
