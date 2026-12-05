@@ -1,7 +1,8 @@
 """Document, range edits and the versioned project file."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import codecs
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,24 @@ from uuid import uuid4
 
 
 FORMAT = "inline-review"
-VERSION = 3
+VERSION = 4
 
 
 def normalize(text):
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+@dataclass(frozen=True)
+class Revision:
+    author: str
+    timestamp: str
+    note: str
+    proposal: str
+    delete_empty: bool
+
+
+def versions_of(review):
+    return (*review.versions, Revision(review.author, review.timestamp, review.note, review.proposal, review.delete_empty))
 
 
 @dataclass
@@ -28,10 +42,26 @@ class Review:
     draft: "Document | None" = None
     needs_review: bool = False
     legacy_parent: str | None = None
+    author: str = ""
+    timestamp: str = ""
+    versions: list[Revision] = field(default_factory=list)
+
+    def revise(self, author, note, proposal, delete_empty, timestamp=None):
+        old = (self.note, self.proposal, self.delete_empty)
+        if old == (note, proposal, delete_empty):
+            return False
+        if self.author or self.timestamp or any(old):
+            self.versions.append(Revision(self.author, self.timestamp, *old))
+        self.note = note
+        self.set_proposal(proposal)
+        self.delete_empty = delete_empty
+        self.author = author
+        self.timestamp = timestamp or datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        return True
 
     def set_proposal(self, value):
-        if self.draft is not None and value != self.proposal:
-            old = self.proposal
+        if self.draft is not None and value != self.draft.text:
+            old = self.draft.text
             start = 0
             while start < min(len(old), len(value)) and old[start] == value[start]:
                 start += 1
@@ -62,6 +92,9 @@ class ArchivedReview:
     reason: str
     draft: "Document | None" = None
     needs_review: bool = False
+    author: str = ""
+    timestamp: str = ""
+    versions: list[Revision] = field(default_factory=list)
 
 
 @dataclass
@@ -102,7 +135,7 @@ class Document:
         self.archive.append(ArchivedReview(
             review.id, parent_id, self.text[review.start:review.end],
             review.note, review.proposal, review.delete_empty, reason,
-            review.draft, review.needs_review,
+            review.draft, review.needs_review, review.author, review.timestamp, list(review.versions),
         ))
 
     def dismiss(self, review_id):
@@ -247,6 +280,7 @@ class Document:
             row = vars(review).copy()
             row.pop("draft")
             row.pop("legacy_parent", None)
+            row["versions"] = [asdict(version) for version in review.versions]
             if review.draft is not None:
                 row["draft"] = review.draft.serialize()
             return row
@@ -262,7 +296,7 @@ class Document:
 
     @classmethod
     def deserialize(cls, data, depth=0):
-        if depth > 60 or not isinstance(data, dict) or data.get("format") != FORMAT or data.get("version") not in (1, 2, VERSION):
+        if depth > 60 or not isinstance(data, dict) or data.get("format") != FORMAT or data.get("version") not in (1, 2, 3, VERSION):
             raise ValueError("项目格式或版本无法识别。")
         text = data.get("text")
         records, history = data.get("reviews"), data.get("archive")
@@ -291,12 +325,36 @@ class Document:
                 raise ValueError("修改稿与子批注的正文不一致。")
             return draft
 
+        def revision_info(row):
+            def read_revision(value):
+                if not isinstance(value, dict):
+                    raise ValueError("批注版本格式无效。")
+                author, timestamp = value.get("author", ""), value.get("timestamp", "")
+                note, proposal, delete_empty = value.get("note"), value.get("proposal"), value.get("delete_empty")
+                if (not all(valid_string(item) for item in (author, timestamp, note, proposal))
+                        or "\r" in proposal or type(delete_empty) is not bool):
+                    raise ValueError("批注版本中的作者、时间或内容无效。")
+                if timestamp:
+                    try:
+                        if datetime.fromisoformat(timestamp).utcoffset() is None:
+                            raise ValueError()
+                    except ValueError as exc:
+                        raise ValueError("批注时间戳须含有效的时区。") from exc
+                return Revision(author, timestamp, note, proposal, delete_empty)
+
+            current = read_revision(row)
+            history = row.get("versions", [])
+            if not isinstance(history, list):
+                raise ValueError("批注版本列表无效。")
+            return {"author": current.author, "timestamp": current.timestamp,
+                    "versions": [read_revision(version) for version in history]}
+
         for row in records:
             start, end = row.get("start"), row.get("end")
             if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
                 raise ValueError("项目中的批注位置超出正文范围。")
             doc.reviews.append(Review(row["id"], start, end, row["note"], row["proposal"], row["delete_empty"],
-                                      draft_for(row), row.get("needs_review", False), row["parent_id"]))
+                                      draft_for(row), row.get("needs_review", False), row["parent_id"], **revision_info(row)))
             parents[row["id"]] = row["parent_id"]
         resolved = {review.id: parent for review, parent, _ in doc.tree()}
         if resolved != parents:
@@ -308,7 +366,7 @@ class Document:
                 raise ValueError("项目中的归档记录无效。")
             doc.archive.append(ArchivedReview(row["id"], row["parent_id"], row["excerpt"],
                                                row["note"], row["proposal"], row["delete_empty"], row["reason"],
-                                               draft_for(row), row.get("needs_review", False)))
+                                               draft_for(row), row.get("needs_review", False), **revision_info(row)))
         return doc
 
     def save(self, path):
@@ -340,12 +398,14 @@ def load_plain(path):
     return Document(normalize(text)), encoding
 
 
-def write_atomic(path, text):
+def write_atomic(path, content: str | bytes):
+    if isinstance(content, str):
+        content = content.encode("utf-8")
     path = Path(path)
     fd, temp_name = tempfile.mkstemp(prefix=".inline-review-", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)

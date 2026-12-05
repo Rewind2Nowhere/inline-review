@@ -11,17 +11,20 @@ import unicodedata
 import sys
 from time import monotonic
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.font import Font, families
 
 from model import Document, Review, load_plain, normalize, valid_string, write_atomic
 from paper_menu import PaperMenu
+from word_io import export_docx, load_docx
+from history_ui import open_history, timestamp_label
 
 
 TITLE = "行间批注"
 PROJECT = ".ireview"
 HERE = Path(__file__).resolve().parent
 FONT_SETTINGS = HERE / "字体设置.json"
+AUTHOR_SETTINGS = HERE / "用户设置.json"
 FONT = "Microsoft YaHei UI"
 SERIF = "SimSun"
 LATIN = re.compile(r"[\x20-\x7e\u00a0-\u024f\u1e00-\u1eff][\x20-\x7e\u00a0-\u024f\u0300-\u036f\u1e00-\u1eff]*")
@@ -38,6 +41,7 @@ LINE = "#c7aa7c"
 REASONS = {"applied": "已应用", "covered": "随外层替换归档",
            "anchor-edited": "锚点被正文编辑移除", "dismissed": "已归档"}
 FILE_TYPES = [("行间批注项目", "*.ireview"), ("纯文本", "*.txt"), ("Markdown", "*.md")]
+WORD_FILE_TYPE = ("Word 文档", "*.docx")
 
 
 def style_latin(widget, index, value, tag):
@@ -476,7 +480,9 @@ class Body(tk.Text):
         frame = tk.Frame(popup, bg=PAPER, highlightthickness=1, highlightbackground=LINE)
         frame.pack(fill="both", expand=True)
         heading, color = ("批注全文", MUTED) if kind == "note" else ("修改全文", ACCENT)
-        tk.Label(frame, text=heading, bg=CARD, fg=color, padx=12, pady=4, anchor="w").pack(fill="x")
+        author = review.author or "未署名"
+        tk.Label(frame, text=f"{heading} · {author} · {timestamp_label(review.timestamp)}", bg=CARD, fg=color,
+                 padx=12, pady=4, anchor="w").pack(fill="x")
         text = self.hover_text = tk.Text(frame, wrap="char", bg=PAPER, fg=color, height=rows,
                                         font=self.annotation_font, relief="flat", padx=11, pady=7, takefocus=False)
         text.pack(fill="both", expand=True)
@@ -569,6 +575,7 @@ class Body(tk.Text):
         target = self.text_review_id(self.pointer_tags(event))
         menu.add_command(label="新增批注", command=self.app.add_review)
         self.add_target_action(menu, "打开此处批注", target, lambda item: self.app.activate(item, focus_note=True))
+        self.add_target_action(menu, "查看此处版本", target, lambda item: open_history(self.app, item))
         menu.add_separator()
         self.add_target_action(menu, "应用当前批注", target, self.app.apply_current)
         self.add_target_action(menu, "应用当前批注及其子批注", target, self.app.apply_branch)
@@ -596,6 +603,13 @@ class Body(tk.Text):
 class Editor:
     def __init__(self, root):
         self.root = root
+        self.reviewer = "本地用户"
+        try:
+            saved_reviewer = json.loads(AUTHOR_SETTINGS.read_text(encoding="utf-8"))
+            if valid_string(saved_reviewer) and 0 < len(saved_reviewer.strip()) <= 40 and "\n" not in saved_reviewer:
+                self.reviewer = saved_reviewer.strip()
+        except (OSError, ValueError):
+            pass
         installed = {name for name in families(root) if not name.startswith("@")}
         self.installed_fonts = sorted(installed, key=str.casefold)
         self.default_fonts = (
@@ -758,7 +772,9 @@ class Editor:
         for label, command, shortcut in (
             ("新建", self.new, "Ctrl+N"), ("打开项目或文本…", self.open_dialog, "Ctrl+O"),
             ("保存项目", self.save, "Ctrl+S"), ("项目另存为…", lambda: self.save(True), "Ctrl+Shift+S"),
-            ("导出正文为 TXT / Markdown…", self.export, ""), ("打开示例", self.open_sample, ""),
+            ("导出正文为 TXT / Markdown…", self.export, ""),
+            ("导出正文为 Word (.docx)…", lambda: self.export(as_word=True), ""),
+            ("打开示例", self.open_sample, ""),
         ):
             files.add_command(label=label, command=command, accelerator=shortcut)
         edit = self.toolbar_menu("编辑")
@@ -768,6 +784,9 @@ class Editor:
         self.reviews_menu = reviews
         for label, command, shortcut in (
             ("新增批注", self.add_review, "Ctrl+M"), ("编辑当前批注", self.edit_active, ""),
+            ("查看当前批注版本…", self.open_current_history, ""),
+            ("查找批注与版本…", lambda: open_history(self), ""),
+            ("设置用户名…", self.choose_reviewer, ""),
             ("批注树与归档", self.open_tree, "Ctrl+L"),
             ("下一条待改", self.next_pending, "F7"), ("上一条待改", lambda: self.next_pending(-1), "Shift+F7"),
         ):
@@ -958,7 +977,7 @@ class Editor:
         self.caret_apply.configure(state="normal" if row and (row[0].ready or row[0].needs_review) else "disabled")
         self.caret_delete.configure(state="normal" if row else "disabled")
         if hasattr(self, "reviews_menu"):
-            for label in ("编辑当前批注", "应用当前批注", "应用当前批注及其子批注", "删除当前批注"):
+            for label in ("编辑当前批注", "查看当前批注版本…", "应用当前批注", "应用当前批注及其子批注", "删除当前批注"):
                 self.reviews_menu.entryconfigure(label, state="normal" if row else "disabled")
 
     def run_caret_action(self, action):
@@ -1101,7 +1120,28 @@ class Editor:
         else:
             self.status.set("请将光标放在灰色批注或未划线的红色修改文字中。")
 
-    def edit_review(self, doc, review, start, end, parent=None):
+    def open_current_history(self):
+        if target := self.body.caret_review_id():
+            open_history(self, target)
+
+    def choose_reviewer(self):
+        value = simpledialog.askstring("设置用户名", "输入用于署名的用户名（最多 40 个字符）。",
+                                       initialvalue=self.reviewer, parent=self.root)
+        if value is None:
+            return
+        value = value.strip()
+        if not value or len(value) > 40 or "\n" in value or "\r" in value or not valid_string(value):
+            messagebox.showwarning("检查用户名", "请输入 1 到 40 个字符的单行用户名。", parent=self.root)
+            return
+        try:
+            write_atomic(AUTHOR_SETTINGS, json.dumps(value, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            messagebox.showerror("用户名保存失败", str(exc), parent=self.root)
+            return
+        self.reviewer = value
+        self.status.set(f"此后的批注版本将署名为「{value}」。")
+
+    def edit_review(self, doc, review, start, end, parent=None, source_version=None):
         window = tk.Toplevel(self.root, bg=CANVAS)
         heading = "编辑批注" if review else "新增批注"
         window.title(heading)
@@ -1119,13 +1159,20 @@ class Editor:
         ribbon.pack(fill="x", pady=(0, 12))
         tk.Label(ribbon, text=self.tree_excerpt(doc.text[start:end]), bg=CARD, fg=INK,
                  font=(SERIF, 13), anchor="w").pack(fill="x")
+        source = source_version or review
+        if source:
+            version = "基于所选版本" if source_version else f"当前第 {len(review.versions) + 1} 版"
+            tk.Label(ribbon, text=f"{version} · {source.author or '未署名'} · {timestamp_label(source.timestamp)}",
+                     bg=CARD, fg=MUTED, anchor="w").pack(fill="x", pady=(3, 0))
+        tk.Label(sheet, text=f"保存时署名为「{self.reviewer}」", bg=PAPER, fg=MUTED,
+                 anchor="w").pack(fill="x", pady=(0, 4))
         confirm = tk.BooleanVar(window, value=False)
         if review and review.needs_review:
             tk.Checkbutton(sheet, text="已核对当前选区和修改稿，恢复待应用", variable=confirm,
                            bg=PAPER, activebackground=PAPER, fg=ACCENT, anchor="w").pack(fill="x", pady=(0, 7))
         boxes = []
-        for caption, value, color in (("批注", review.note if review else "", MUTED),
-                                      ("修改", review.proposal if review else "", ACCENT)):
+        for caption, value, color in (("批注", source.note if source else "", MUTED),
+                                      ("修改", source.proposal if source else "", ACCENT)):
             tk.Label(sheet, text=caption, bg=PAPER, fg=color, anchor="w",
                      font=(SERIF, 12, "bold")).pack(fill="x")
             box = tk.Text(sheet, height=3, wrap="char", bg="#fffaec", fg=color, font=self.writing_fonts[13][0],
@@ -1138,7 +1185,7 @@ class Editor:
             box.edit_modified(False)
             box.bind("<<Modified>>", self.style_input)
             boxes.append(box)
-        delete = tk.BooleanVar(window, value=review.delete_empty if review else False)
+        delete = tk.BooleanVar(window, value=source.delete_empty if source else False)
         actions = tk.Frame(window, bg=CANVAS)
         actions.pack(fill="x", padx=20, pady=(2, 15))
         tk.Checkbutton(actions, text="修改留空时删除原文", variable=delete, bg=CANVAS,
@@ -1157,18 +1204,22 @@ class Editor:
                 window.destroy()
                 self.redraw()
                 return
+            if review and (note, proposal, delete.get()) == (review.note, review.proposal, review.delete_empty) and not confirm.get():
+                window.destroy()
+                self.body.focus_set()
+                return
             self.remember()
             item = review or doc.add(start, end)
             if parent is not None:
                 parent.draft = doc
                 self.expanded.add(parent.id)
-            item.note = note
-            item.set_proposal(proposal)
-            item.delete_empty = delete.get()
+            changed = item.revise(self.reviewer, note, proposal, delete.get())
             if confirm.get():
                 item.needs_review = False
             window.destroy()
             self.activate(item.id, reveal=review is not None)
+            if changed:
+                self.status.set(f"已保存第 {len(item.versions) + 1} 版，署名「{self.reviewer}」。")
 
         tk.Button(actions, text="保存批注", command=save_review, bg=ACCENT, fg=PAPER,
                   relief="flat", padx=15, pady=5, cursor="hand2").pack(side="right")
@@ -1279,7 +1330,8 @@ class Editor:
         flagged_before = {review.id for review in doc.reviews if review.needs_review}
         _, promoted = doc.apply([item])
         if owners:
-            owners[-1].proposal = doc.text
+            owner = owners[-1]
+            owner.revise(self.reviewer, owner.note, doc.text, owner.delete_empty)
         self.active = None
         self.redraw(owners[0].start if owners else item.start, "caret")
         newly_flagged = sum(review.needs_review and review.id not in flagged_before for review in doc.reviews)
@@ -1364,7 +1416,7 @@ class Editor:
             applied += count_applied
             promoted += count_promoted
             if draft_owner:
-                draft_owner.proposal = doc.text
+                draft_owner.revise(self.reviewer, draft_owner.note, doc.text, draft_owner.delete_empty)
         if not self.locate(self.active):
             self.active = None
         self.redraw(reveal="caret")
@@ -1437,7 +1489,8 @@ class Editor:
             if row:
                 excerpt, item, _ = row
                 suggestion = item.proposal or ("（删除原文）" if item.delete_empty else "（未填写）")
-                detail.insert("1.0", f"原文\n{excerpt}\n\n批注\n{item.note}\n\n替换正文为\n{suggestion}")
+                detail.insert("1.0", f"{item.author or '未署名'} · {timestamp_label(item.timestamp)} · 第 {len(item.versions) + 1} 版\n\n"
+                                     f"原文\n{excerpt}\n\n批注\n{item.note}\n\n替换正文为\n{suggestion}")
             detail.configure(state="disabled")
 
         def navigate(_event=None):
@@ -1504,7 +1557,7 @@ class Editor:
             self.load_path(HERE / "示例.ireview", sample=True)
 
     def open_dialog(self):
-        path = filedialog.askopenfilename(parent=self.root, title="打开项目或文本", filetypes=FILE_TYPES)
+        path = filedialog.askopenfilename(parent=self.root, title="打开项目或文稿", filetypes=[*FILE_TYPES, WORD_FILE_TYPE])
         if path and self.safe_to_leave():
             self.load_path(Path(path))
 
@@ -1519,8 +1572,11 @@ class Editor:
                 doc, encoding = load_plain(path)
                 self.set_document(doc, name=path.name)
                 self.status.set(f"已按 {encoding} 导入。保存项目可保留批注层级。")
+            elif path.suffix.lower() == ".docx":
+                self.set_document(load_docx(path), name=path.name)
+                self.status.set("已导入 Word 正文。保存为 .ireview 可保留在这里添加的批注。")
             else:
-                raise ValueError("请选择 .ireview、.txt 或 .md 文件。")
+                raise ValueError("请选择 .ireview、.txt、.md 或 .docx 文件。")
         except (OSError, ValueError, UnicodeError) as exc:
             messagebox.showerror("打开失败", str(exc), parent=self.root)
 
@@ -1549,17 +1605,24 @@ class Editor:
         self.status.set(f"已保存 {path.name}。")
         return True
 
-    def export(self):
+    def export(self, as_word=False):
         default = Path(self.name).stem if self.name != "未命名" else "文稿"
-        chosen = filedialog.asksaveasfilename(parent=self.root, title="导出当前正文", defaultextension=".txt",
-                                              initialfile=default, filetypes=FILE_TYPES[1:])
+        filetypes = [WORD_FILE_TYPE] if as_word else FILE_TYPES[1:]
+        chosen = filedialog.asksaveasfilename(parent=self.root, title="导出当前正文",
+                                              defaultextension=".docx" if as_word else ".txt",
+                                              initialfile=default, filetypes=filetypes)
         if not chosen:
             return
         path = Path(chosen)
         try:
-            if path.suffix.lower() not in (".txt", ".md"):
+            if as_word:
+                if path.suffix.lower() != ".docx":
+                    raise ValueError("Word 导出须使用 .docx 扩展名。")
+                export_docx(path, self.doc.text)
+            elif path.suffix.lower() in (".txt", ".md"):
+                write_atomic(path, self.doc.text)
+            else:
                 raise ValueError("正文导出支持 .txt 或 .md 扩展名。")
-            write_atomic(path, self.doc.text)
         except (OSError, ValueError) as exc:
             messagebox.showerror("导出失败", str(exc), parent=self.root)
             return

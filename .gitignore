@@ -2,5 +2,6 @@ __pycache__/
 *.py[cod]
 .venv/
 /字体设置.json
+/用户设置.json
 *.ireview
 !/示例.ireview

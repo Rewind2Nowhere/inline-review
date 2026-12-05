@@ -5,13 +5,87 @@ from tkinter import ttk
 from tkinter.font import nametofont
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from app import Editor
-from model import Document, load_plain
+from history_ui import find_versions
+from model import Document, load_plain, versions_of
 from paper_menu import DISABLED, HOVER, PAPER, PaperMenu
+from word_io import export_docx, load_docx
 
 
 class ModelTests(unittest.TestCase):
+    def test_review_versions_filter_archive_and_reload(self):
+        doc = Document("相同下划线和正文。")
+        item = doc.add(0, 5)
+        item.revise("林舟", "第一版", "初稿", False, "2026-12-03T10:00:00+08:00")
+        item.revise("许宁", "第二版", "修改稿", False, "2026-12-04T14:30:00+08:00")
+        item.revise("林舟", "第三版", "终稿", False, "2026-12-05T10:15:00+08:00")
+        self.assertEqual(len(doc.reviews), 1)
+        self.assertEqual([version.proposal for version in versions_of(item)], ["初稿", "修改稿", "终稿"])
+        self.assertFalse(item.revise("许宁", "第三版", "终稿", False))
+        matches = find_versions(doc, "许", "2026-12-04T14:00:00+08:00", "2026-12-04T15:00:00+08:00")
+        self.assertEqual([(match.number, match.current) for match in matches], [(2, False)])
+        self.assertEqual(find_versions(doc, "许宁", "2026-12-04T15:00:00+08:00"), [])
+        doc.apply([item])
+        restored = Document.deserialize(doc.serialize())
+        self.assertEqual([(match.revision.author, match.active) for match in find_versions(restored)],
+                         [("林舟", False), ("许宁", False), ("林舟", False)])
+        with self.assertRaises(ValueError):
+            find_versions(restored, start="2026-12-06", end="2026-12-04")
+
+    def test_old_project_versions_have_unknown_attribution(self):
+        doc = Document("旧文件")
+        doc.add(0, 1).note = "原批注"
+        old = doc.serialize()
+        old["version"] = 3
+        for key in ("author", "timestamp", "versions"):
+            del old["reviews"][0][key]
+        restored = Document.deserialize(old)
+        self.assertEqual(find_versions(restored)[0].revision.timestamp, "")
+        self.assertEqual(find_versions(restored, start="2026-12-01"), [])
+
+    def test_import_word_body_relationship_text_and_table(self):
+        package_links = '''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
+                        Target="/parts/main%20text.xml"/>
+        </Relationships>'''
+        word_body = '''<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"><w:body>
+          <w:p><w:pPr><w:tabs><w:tab w:val="left"/></w:tabs></w:pPr>
+            <w:r><w:t xml:space="preserve">标题 </w:t><w:tab/></w:r>
+            <w:hyperlink><w:r><w:t>链接</w:t></w:r></w:hyperlink>
+            <w:r><w:br/><w:t>次行😀</w:t></w:r>
+            <w:del><w:r><w:delText>删除</w:delText></w:r></w:del>
+            <w:ins><w:r><w:t>新增</w:t></w:r></w:ins>
+          </w:p><w:p/>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:t>左</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>右</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+          <w:sdt><w:sdtContent><w:p><w:r><w:t>末段</w:t></w:r></w:p></w:sdtContent></w:sdt>
+        </w:body></w:document>'''
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "导入.docx")
+            with ZipFile(path, "w") as package:
+                package.writestr("_rels/.rels", package_links)
+                package.writestr("parts/main text.xml", word_body)
+            self.assertEqual(load_docx(path).text, "标题 \t链接\n次行😀新增\n\n左\t右\n末段")
+            path.write_bytes(b"not a Word package")
+            with self.assertRaisesRegex(ValueError, "有效且未加密"):
+                load_docx(path)
+
+    def test_export_word_unicode_whitespace_and_atomic_validation(self):
+        text = "  中文 & <英文> 😀\t次列\n\n尾行  \n"
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "导出.docx")
+            export_docx(path, text)
+            with ZipFile(path) as package:
+                self.assertIsNone(package.testzip())
+                self.assertIn(b'xml:space="preserve"', package.read("word/document.xml"))
+            self.assertEqual(load_docx(path).text, text)
+            before = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Word 格式无法保存"):
+                export_docx(path, "非法\x0c字符")
+            self.assertEqual(path.read_bytes(), before)
+
     def test_legacy_tree_and_overlapping_siblings(self):
         doc = Document("0123456789abcdef")
         leaf = doc.add(4, 6)
@@ -232,6 +306,8 @@ class EditorTests(unittest.TestCase):
             self.assertEqual(Document.load(path).serialize(), doc.serialize())
         app.apply_current(child.id)
         self.assertEqual(parent.proposal, "雨后，小径积了水。")
+        self.assertEqual(parent.versions[0].proposal, "雨后，步道积了水。")
+        self.assertEqual(parent.author, app.reviewer)
         self.assertEqual(doc.text, "雨后，河岸很湿。")
         app.activate(parent.id)
         app.apply_current(parent.id)
@@ -665,6 +741,10 @@ class EditorTests(unittest.TestCase):
         self.root.update()
         self.assertIn("同一排工具栏", app.doc.text)
         self.assertIn("四个菜单靠左", app.doc.text)
+        self.assertIn("四、Word 正文往返。", app.doc.text)
+        self.assertIn("多人版本实例", app.doc.text)
+        example_matches = find_versions(app.doc, "许宁", "2026-12-04T00:00:00+08:00", "2026-12-05T23:59:59+08:00")
+        self.assertEqual([(match.excerpt, match.number) for match in example_matches], [("多人版本实例", 2)])
         self.assertTrue(app.doc.text.startswith("雨后河岸"))
         self.assertTrue(app.doc.reviews[0].draft.reviews[0].draft.reviews)
         review = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "悬停长文示例")
@@ -785,6 +865,79 @@ class EditorTests(unittest.TestCase):
                     app.export()
                 self.assertEqual(exported.read_text(encoding="utf-8"), content)
                 self.assertEqual(original.read_text(encoding="utf-8"), content)
+
+    def test_word_import_save_project_and_export_from_file_menu(self):
+        app = self.editor
+        with TemporaryDirectory() as folder:
+            original = Path(folder, "Word 原稿.docx")
+            export_docx(original, "原始正文。\n\n下一段。")
+            original_bytes = original.read_bytes()
+            files = app.toolbar_menus["文件"]
+            with patch("app.filedialog.askopenfilename", return_value=str(original)) as dialog:
+                files.invoke("打开项目或文本…")
+                self.assertIn(("Word 文档", "*.docx"), dialog.call_args.kwargs["filetypes"])
+            self.assertEqual(app.doc.text, "原始正文。\n\n下一段。")
+            item = app.doc.add(0, 2)
+            item.note, item.proposal = "待处理的批注", "未应用的修改"
+            project = Path(folder, "项目.ireview")
+            with patch("app.filedialog.asksaveasfilename", return_value=str(project)):
+                files.invoke("保存项目")
+            self.assertEqual(Document.load(project).reviews[0].note, item.note)
+            destination = Path(folder, "结果.docx")
+            with patch("app.filedialog.asksaveasfilename", return_value=str(destination)) as dialog:
+                files.invoke("导出正文为 Word (.docx)…")
+                self.assertEqual(dialog.call_args.kwargs["defaultextension"], ".docx")
+            self.assertEqual(load_docx(destination).text, app.doc.text)
+            self.assertEqual(original.read_bytes(), original_bytes)
+
+    def test_two_local_users_edit_one_node_and_find_versions(self):
+        app, body = self.editor, self.body
+        doc = Document("这条下划线。")
+        app.set_document(doc)
+        with TemporaryDirectory() as folder:
+            profile = Path(folder, "用户设置.json")
+            with patch("app.AUTHOR_SETTINGS", profile), patch("app.simpledialog.askstring", return_value="甲作者"):
+                app.reviews_menu.invoke("设置用户名…")
+            body.tag_add("sel", body.display(0), body.display(2))
+            app.add_review()
+            self.save_dialog("第一版批注", "甲的改法")
+            item = doc.reviews[0]
+            self.assertEqual(item.author, "甲作者")
+            self.assertTrue(item.timestamp)
+            with patch("app.AUTHOR_SETTINGS", profile), patch("app.simpledialog.askstring", return_value="乙作者"):
+                app.reviews_menu.invoke("设置用户名…")
+            self.assertIn("乙作者", profile.read_text(encoding="utf-8"))
+            app.activate(item.id, focus_note=True)
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            for panel in dialog.winfo_children():
+                for box in panel.winfo_children():
+                    if isinstance(box, tk.Text):
+                        box.delete("1.0", "end")
+            self.save_dialog("第二版批注", "乙的改法")
+            self.assertEqual([(version.author, version.proposal) for version in versions_of(item)],
+                             [("甲作者", "甲的改法"), ("乙作者", "乙的改法")])
+            self.assertEqual(len(doc.reviews), 1)
+            app.reviews_menu.invoke("查找批注与版本…")
+            finder = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            content = finder.winfo_children()[0]
+            filters = content.winfo_children()[0]
+            first = next(w for w in filters.winfo_children() if isinstance(w, ttk.Entry))
+            first.insert(0, "甲作者")
+            next(w for w in filters.winfo_children() if isinstance(w, ttk.Button) and w.cget("text") == "查找").invoke()
+            result = next(w for w in content.winfo_children() if isinstance(w, ttk.Treeview))
+            self.assertEqual(len(result.get_children()), 1)
+            self.assertEqual(result.item("0", "values")[0], "甲作者")
+            commands = next(w for w in content.winfo_children() if isinstance(w, ttk.Frame)
+                            and any(isinstance(child, ttk.Button) and child.cget("text") == "基于此版编辑"
+                                    for child in w.winfo_children()))
+            next(w for w in commands.winfo_children() if isinstance(w, ttk.Button)
+                 and w.cget("text") == "基于此版编辑").invoke()
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            boxes = [box for panel in dialog.winfo_children() for box in panel.winfo_children() if isinstance(box, tk.Text)]
+            self.assertEqual(boxes[1].get("1.0", "end-1c"), "甲的改法")
+            self.save_dialog("", "")
+            self.assertEqual([(version.author, version.proposal) for version in versions_of(item)],
+                             [("甲作者", "甲的改法"), ("乙作者", "乙的改法"), ("乙作者", "甲的改法")])
 
 
 if __name__ == "__main__":
