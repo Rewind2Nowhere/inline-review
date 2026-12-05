@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import tkinter as tk
 from tkinter import ttk
 
-from model import ArchivedReview, Review, Revision, versions_of
+from model import ArchivedReview, Review, Revision, version_number, versions_of
 from paper_menu import HOVER, INK, PAPER
 
 
@@ -17,17 +17,26 @@ class Match:
     number: int
     current: bool
     active: bool
+    branch: str = ""
 
 
-def review_sources(doc, visible=True):
+def review_sources(doc, visible=True, *, include_alternatives=False, branch=""):
     for item, _, _ in doc.tree():
-        yield item, doc.text[item.start:item.end], visible
-        if item.draft:
-            yield from review_sources(item.draft, visible)
+        yield from version_sources(doc.text[item.start:item.end], item, visible, include_alternatives, branch)
     for item in doc.archive:
-        yield item, item.excerpt, False
-        if item.draft:
-            yield from review_sources(item.draft, False)
+        yield from version_sources(item.excerpt, item, False, include_alternatives, branch)
+
+
+def version_sources(excerpt, item, visible, include_alternatives, branch):
+    yield item, excerpt, visible, branch
+    if item.draft:
+        yield from review_sources(item.draft, visible, include_alternatives=include_alternatives, branch=branch)
+    if include_alternatives and item.versions:
+        for number, revision in enumerate(versions_of(item), start=1):
+            if number != version_number(item) and revision.draft:
+                label = f"「{excerpt}」第 {number} 版"
+                location = f"{branch} → {label}" if branch else label
+                yield from review_sources(revision.draft, False, include_alternatives=True, branch=location)
 
 
 def parse_bound(value, *, end=False):
@@ -52,11 +61,12 @@ def find_versions(doc, author="", start="", end="", review_id=None):
         raise ValueError("开始时间须早于结束时间。")
     username = author.strip().casefold()
     results = []
-    for item, excerpt, active in review_sources(doc):
+    for item, excerpt, active, branch in review_sources(doc, include_alternatives=review_id is None):
         if review_id and item.id != review_id:
             continue
         versions = versions_of(item)
-        for index, revision in enumerate(versions, start=1):
+        first_number = (item.applied_version or 1) if isinstance(item, ArchivedReview) else 1
+        for index, revision in enumerate(versions, start=first_number):
             if username not in revision.author.casefold():
                 continue
             instant = datetime.fromisoformat(revision.timestamp) if revision.timestamp else None
@@ -64,7 +74,7 @@ def find_versions(doc, author="", start="", end="", review_id=None):
                     or last and (instant is None or instant > last or (exclusive and instant == last))):
                 continue
             results.append((instant or datetime.min.replace(tzinfo=timezone.utc),
-                            Match(item, revision, excerpt, index, index == len(versions), active)))
+                            Match(item, revision, excerpt, index, index == version_number(item), active, branch)))
     return [match for _, match in sorted(results, key=lambda pair: pair[0], reverse=True)]
 
 
@@ -133,6 +143,8 @@ def open_history(editor, review_id=None):
     locate.pack(side="right")
     edit = ttk.Button(actions, text="基于此版编辑", command=lambda: go(revise=True))
     edit.pack(side="right", padx=8)
+    switch = ttk.Button(actions, text="切换到此版本", command=lambda: go(switch_version=True))
+    switch.pack(side="right")
     matches = []
 
     def selected():
@@ -145,11 +157,14 @@ def open_history(editor, review_id=None):
         if match:
             item = match.revision
             suggestion = item.proposal or ("（删除原文）" if item.delete_empty else "（未填写）")
-            detail.insert("1.0", f"原文\n{match.excerpt}\n\n批注\n{item.note}\n\n修改稿\n{suggestion}")
+            children = sum(1 for _, _, active, _ in review_sources(item.draft) if active) if item.draft else 0
+            location = f"所属历史版本\n{match.branch}\n\n" if match.branch else ""
+            detail.insert("1.0", f"{location}原文\n{match.excerpt}\n\n批注\n{item.note}\n\n修改稿\n{suggestion}\n\n子批注 {children} 条")
         detail.configure(state="disabled")
         state = "normal" if match and match.active else "disabled"
         locate.configure(state=state)
         edit.configure(state=state)
+        switch.configure(state="normal" if match and match.active and not match.current else "disabled")
 
     def search(_event=None):
         try:
@@ -160,7 +175,7 @@ def open_history(editor, review_id=None):
         matches[:] = results
         table.delete(*table.get_children())
         for index, match in enumerate(matches):
-            state = "归档" if not match.active else ("当前" if match.current else "历史")
+            state = "历史分支" if match.branch else ("归档" if not match.active else ("当前" if match.current else "历史"))
             table.insert("", "end", iid=str(index), text=editor.tree_excerpt(match.excerpt),
                          values=(match.revision.author or "未署名", timestamp_label(match.revision.timestamp),
                                  f"第 {match.number} 版 · {state}"))
@@ -170,16 +185,19 @@ def open_history(editor, review_id=None):
         show_detail()
         return "break"
 
-    def go(_event=None, *, revise=False):
+    def go(_event=None, *, revise=False, switch_version=False):
         match = selected()
         if match and match.active:
             row = editor.locate(match.item.id)
             if row:
                 window.destroy()
-                editor.activate(match.item.id)
-                if revise:
-                    item, _, _, doc, _ = row
-                    editor.edit_review(doc, item, item.start, item.end, source_version=match.revision)
+                if switch_version:
+                    editor.switch_review_version(match.item.id, match.number)
+                else:
+                    editor.activate(match.item.id)
+                    if revise:
+                        item, _, _, doc, _ = row
+                        editor.edit_review(doc, item, item.start, item.end, source_version=match.revision)
 
     table.bind("<<TreeviewSelect>>", show_detail)
     table.bind("<Double-1>", go)

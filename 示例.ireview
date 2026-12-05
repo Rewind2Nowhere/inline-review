@@ -1,22 +1,18 @@
 {
   "format": "inline-review",
-  "version": 4,
-  "text": "行间批注　示例与使用说明\n\n一、操作说明\n\n① 菜单。四个菜单靠左，新增、应用、删除和批注树按钮靠右。可在同一排工具栏中打开「视图」，看看米黄色菜单里的浅棕色高亮。右键菜单用同一套配色，灰色表示该项暂不可用。\n② 添加、展开、编辑。选中正文或红色修改稿，按 Ctrl+M 新增批注。双击下划线展开或收起。双击灰色批注、未划线的红色修改或省略号可编辑。把鼠标停在省略号上，可在不移动正文的情况下阅读全文。\n③ 应用和撤销。把插入光标放进行间文字，再用工具栏应用或删除当前批注。右键可选择只应用当前、连带子批注或批量应用。用 Ctrl+Z 撤销。练习时可另存为一份新项目。\n④ 保存与导出。用「文件 → 保存项目」生成 .ireview，保留批注、修改稿和历史。导入 TXT、Markdown 或 Word 后，同样以 .ireview 保存项目。 Word 正文往返。用「文件 → 导出正文为 Word (.docx)…」导出，再打开该文件即可检查正文。TXT 和 Markdown 也可通过「导出正文」生成。导出的是当前正文。\n⑤ 署名与查找。「批注 → 设置用户名」修改此后版本的署名。「查找批注与版本」可按作者和日期筛选。试填「许宁」，日期从 2026-12-04 到 2026-12-05，可查到下方的第 2 版。\n\n二、下划线示例\n\n双击嵌套下划线示例展开本条批注，再双击红色修改里的下划线。子批注展开后，仍可按同样方式看下一层。\n\n请试读悬停长文示例，再看看旁边的短批注示例。比较两个下划线各自对应的行间文字，再分别把鼠标停在灰色和红色的省略号上。\n\n多人版本实例。同一条建议，保留每次调整的措辞。右键行间文字选择「查看此处版本」，再比对两个作者的内容。\n\n三、真实文稿示例\n\n新闻稿　嫦娥六号携月背样品返回地球\n以下正文据国家航天局 2024 年 6 月 25 日通报整理，批注为编辑演示。\n2024年6月25日14时07分，携带月背样品的嫦娥六号返回器降落在内蒙古四子王旗。此次任务完成了人类首次从月球背面采样并送回地球。\n通报当日，回收后的返回器计划运往北京开舱。国家航天局将向地面应用系统移交样品，供后续储存、分析和研究。\n来源见国家航天局《嫦娥六号任务圆满成功实现世界首次月球背面采样返回》\nhttps://www.cnsa.gov.cn/n6758823/n6758838/c10565180/content.html\n\n文学作品　鲁迅《故乡》\n小说开头，叙述者在深冬乘船返乡。以下是描写船舱的一句短引，红字仅供试改。\n「冷風吹進船艙中，嗚嗚的響」\n隔着船篷向外望，叙述者看见荒村，眼前的萧索和记忆中的故乡形成对照。\n来源见鲁迅《故乡》，维基文库\nhttps://zh.wikisource.org/zh-hant/%E6%95%85%E9%84%89\n\n会议纪要　香港立法会民政及文化体育事务委员会\n根据委员会 2024 年 5 月 28 日公开纪要整理，供练习区分议程决定、讨论和跟进。\n委员会同意下次例会在6月21日举行，讨论青年境外实习与交流，以及爱秩序湾体育馆及休憩用地的施工前期工序。\n会上，政府汇报推广有利家庭的文化和推动妇女发展的措施，并回应委员的意见和提问。\n在文体旅融合议题上，委员建议研究运用大数据设计旅游项目。政府表示会考虑这些建议，并继续推进相关工作。\n来源见立法会文件 CB(2)859/2024，纪要第 1 至 2 页\nhttps://www.legco.gov.hk/yr2024/chinese/panels/ha/minutes/ha20240528.pdf#page=1",
+  "version": 6,
+  "text": "行间批注　示例与使用说明\n\n一、操作说明\n\n① 菜单。四个菜单靠左，新增、应用、删除和批注树按钮靠右。可在同一排工具栏中打开「视图」，看看米黄色菜单里的浅棕色高亮。右键菜单用同一套配色，灰色表示该项暂不可用。\n② 添加、展开、编辑。选中正文或红色修改稿，按 Ctrl+M 新增批注。双击下划线展开或收起。双击灰色批注、未划线的红色修改或省略号可编辑。把鼠标停在省略号上，可在不移动正文的情况下阅读全文。编辑弹窗可以缩放，保存按钮固定在底部。\n③ 应用和撤销。把插入光标放进行间文字，再用工具栏应用或删除当前批注。右键可选择只应用当前、连带子批注或批量应用。用 Ctrl+Z 撤销。练习时可另存为一份新项目。\n④ 保存与导出。用「文件 → 保存项目」生成 .ireview，保留批注、修改稿和历史。导入 TXT、Markdown 或 Word 后，同样以 .ireview 保存项目。 Word 正文往返。用「文件 → 导出正文为 Word (.docx)…」导出，再打开该文件即可检查正文。TXT 和 Markdown 也可通过「导出正文」生成。导出的是当前正文。\n⑤ 署名与查找。「批注 → 设置用户名」修改此后版本的署名。把 .ireview 发给同事，对方打开后仍可看到原来的作者和时间。「查找批注与版本」可按作者和日期筛选。试填「许宁」，日期从 2026-12-04 到 2026-12-05，可查到下方的第 2 版。\n⑥ 交付 Word。通过「文件 → 导出 Word（含批注）…」导出本示例，在 Word 的审阅窗格检查署名和修改建议。论文或纪要定稿可继续使用仅导出正文的选项。\n\n二、下划线示例\n\n双击嵌套下划线示例展开本条批注，再双击红色修改里的下划线。子批注展开后，仍可按同样方式看下一层。\n\n请试读悬停长文示例，再看看旁边的短批注示例。比较两个下划线各自对应的行间文字，再分别把鼠标停在灰色和红色的省略号上。\n\n多人版本实例。同一条建议，保留每次调整的措辞。右键行间文字选择「查看此处版本」，选择「许宁」的第 2 版，点「切换到此版本」。红色修改会换成第 2 版，双击其中的下划线能看到该版的子批注。也可切回第 3 版比较两处子批注。切回第 2 版后，从父级灰色批注的右键菜单选择「应用当前批注」。第 2 版成为正文，它的子批注仍可继续处理，其他版本及其子批注随即清理。按 Ctrl+Z 可恢复练习原状。把用户名设为「林舟」后，双击这条批注的行间文字。选择「保存批注」可更新自己的当前版本，选择「保存批注为新版本」可保留本版。改用其他用户名修改时，普通保存也会保留原作者的版本。\n\n待复核练习。打开下一行的灰色批注窗口，比较「调整前选区」与「当前选区」。点米黄色的「保存并重新选区…」先保存批注文字，再回到文稿拖选新范围，例如「等待核对附件」。按 Enter 移动下划线，或按 Esc 放弃移动。确认后弹窗会重新打开，核对新范围和修改稿后再恢复待应用。\n会前材料已整理，等待核对附件。\n\n三、真实文稿示例\n\n新闻稿　嫦娥六号携月背样品返回地球\n以下正文据国家航天局 2024 年 6 月 25 日通报整理，批注为编辑演示。\n2024年6月25日14时07分，携带月背样品的嫦娥六号返回器降落在内蒙古四子王旗。此次任务完成了人类首次从月球背面采样并送回地球。\n通报当日，回收后的返回器计划运往北京开舱。国家航天局将向地面应用系统移交样品，供后续储存、分析和研究。\n来源见国家航天局《嫦娥六号任务圆满成功实现世界首次月球背面采样返回》\nhttps://www.cnsa.gov.cn/n6758823/n6758838/c10565180/content.html\n\n文学作品　鲁迅《故乡》\n小说开头，叙述者在深冬乘船返乡。以下是描写船舱的一句短引，红字仅供试改。\n「冷風吹進船艙中，嗚嗚的響」\n隔着船篷向外望，叙述者看见荒村，眼前的萧索和记忆中的故乡形成对照。\n来源见鲁迅《故乡》，维基文库\nhttps://zh.wikisource.org/zh-hant/%E6%95%85%E9%84%89\n\n会议纪要　香港立法会民政及文化体育事务委员会\n根据委员会 2024 年 5 月 28 日公开纪要整理，供练习区分议程决定、讨论和跟进。\n委员会同意下次例会在6月21日举行，讨论青年境外实习与交流，以及爱秩序湾体育馆及休憩用地的施工前期工序。\n会上，政府汇报推广有利家庭的文化和推动妇女发展的措施，并回应委员的意见和提问。\n在文体旅融合议题上，委员建议研究运用大数据设计旅游项目。政府表示会考虑这些建议，并继续推进相关工作。\n来源见立法会文件 CB(2)859/2024，纪要第 1 至 2 页\nhttps://www.legco.gov.hk/yr2024/chinese/panels/ha/minutes/ha20240528.pdf#page=1",
   "reviews": [
     {
       "id": "8262359f7e2948baa6280b46f73e133b",
-      "start": 573,
-      "end": 580,
+      "start": 708,
+      "end": 715,
       "note": "双击修改里的红线，观察子批注独立展开。",
       "proposal": "逐层展开修改稿。",
       "delete_empty": false,
-      "needs_review": false,
-      "author": "示例作者",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
       "draft": {
         "format": "inline-review",
-        "version": 4,
+        "version": 6,
         "text": "逐层展开修改稿。",
         "reviews": [
           {
@@ -26,13 +22,9 @@
             "note": "这是第二层，再试试修改里的线。",
             "proposal": "展开下一层",
             "delete_empty": false,
-            "needs_review": false,
-            "author": "示例作者",
-            "timestamp": "2026-12-05T11:00:00+08:00",
-            "versions": [],
             "draft": {
               "format": "inline-review",
-              "version": 4,
+              "version": 6,
               "text": "展开下一层",
               "reviews": [
                 {
@@ -46,22 +38,36 @@
                   "author": "示例作者",
                   "timestamp": "2026-12-05T11:00:00+08:00",
                   "versions": [],
+                  "review_context": null,
+                  "active_version": null,
                   "parent_id": null
                 }
               ],
               "archive": []
             },
+            "needs_review": false,
+            "author": "示例作者",
+            "timestamp": "2026-12-05T11:00:00+08:00",
+            "versions": [],
+            "review_context": null,
+            "active_version": null,
             "parent_id": null
           }
         ],
         "archive": []
       },
+      "needs_review": false,
+      "author": "示例作者",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
       "parent_id": null
     },
     {
       "id": "72e1668bf56f47dd8aab31ebef24a96d",
-      "start": 624,
-      "end": 630,
+      "start": 759,
+      "end": 765,
       "note": "这是灰色批注的全文。行间只显示开头，末尾的省略号说明还有内容。悬停后可以阅读剩下的句子。阅读完把鼠标移开，留意这一段和下面的段落始终保持原位。这条批注特意放在另一条批注前面，方便观察两者之间仍留有间隔。",
       "proposal": "这是红色修改建议的全文。可以将本句改写为「先悬停读完建议，再决定是否采用」。灰色与红色省略号各自打开对应内容。需要修改措辞时，可以直接双击红色省略号打开编辑窗口，再把这段示范性文字改成自己的版本。",
       "delete_empty": false,
@@ -69,12 +75,14 @@
       "author": "示例作者",
       "timestamp": "2026-12-01T10:00:00+08:00",
       "versions": [],
+      "review_context": null,
+      "active_version": null,
       "parent_id": null
     },
     {
       "id": "1b748998c4ce45009405806f61ffc4d1",
-      "start": 637,
-      "end": 642,
+      "start": 772,
+      "end": 777,
       "note": "短注",
       "proposal": "简例",
       "delete_empty": false,
@@ -82,122 +90,40 @@
       "author": "示例作者",
       "timestamp": "2026-12-01T10:00:00+08:00",
       "versions": [],
+      "review_context": null,
+      "active_version": null,
       "parent_id": null
     },
-    {
-      "id": "966dcbd1935c4d7aafa61a7cbb07318d",
-      "start": 833,
-      "end": 843,
-      "note": "补足通报中的落点范围，地点更精确。",
-      "proposal": "着陆于内蒙古四子王旗预定区域",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例新闻编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "1a25f2043b904259a1c82463e7c1c66d",
-      "start": 848,
-      "end": 867,
-      "note": "导语已经交代月背样品，这里可压缩表述。",
-      "proposal": "实现了人类首次月背采样返回",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例新闻编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "28f759f930334ecc9f399c751a141f09",
-      "start": 881,
-      "end": 889,
-      "note": "这是通报当日的后续安排，保留计划时态。",
-      "proposal": "",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例新闻编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "838c45b46c8b4c54a8ff546722c56988",
-      "start": 1072,
-      "end": 1079,
-      "note": "试用更强的动词，比较改后是否损失原句的舒缓节奏。",
-      "proposal": "冷風灌進船艙",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例文学编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "d521586dde054504b1c8d937ee522e97",
-      "start": 1080,
-      "end": 1084,
-      "note": "拟声承接风入船舱的动作，建议保留。",
-      "proposal": "",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例文学编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "86f3195a9e1a41db9d5155cf84f82232",
-      "start": 1260,
-      "end": 1277,
-      "note": "把决定事项明确写成下次例会的议程。",
-      "proposal": "确定6月21日例会讨论两项议题，即",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例纪要编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "3e8b9b9be14e4da09aaf5ac5746764b0",
-      "start": 1338,
-      "end": 1348,
-      "note": "此处是讨论过程，可与上一段的议程决定区分。",
-      "proposal": "就委员意见和提问作出回应",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例纪要编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    },
-    {
-      "id": "127f8ace03d84b558b81944eb23c0adb",
-      "start": 1378,
-      "end": 1389,
-      "note": "这是政府回应和跟进方向，避免把建议写成已经落实的决定。",
-      "proposal": "",
-      "delete_empty": false,
-      "needs_review": false,
-      "author": "示例纪要编辑",
-      "timestamp": "2026-12-05T11:00:00+08:00",
-      "versions": [],
-      "parent_id": null
-    }
-  ],
-  "archive": [
     {
       "id": "5839bb0fbce74d2cafa3661a83a24993",
-      "parent_id": null,
-      "excerpt": "多人版本实例",
+      "start": 816,
+      "end": 822,
       "note": "保留旧稿提示，压缩开头。",
       "proposal": "先看修改理由，再对照旧稿。",
       "delete_empty": false,
-      "reason": "anchor-edited",
+      "draft": {
+        "format": "inline-review",
+        "version": 6,
+        "text": "先看修改理由，再对照旧稿。",
+        "reviews": [
+          {
+            "id": "447d0dbe34804b0cb499030a4b1fdef4",
+            "start": 2,
+            "end": 6,
+            "note": "第 3 版的子批注。采用第 2 版后，这条会随第 3 版清理。",
+            "proposal": "修订理由",
+            "delete_empty": false,
+            "needs_review": false,
+            "author": "示例责任编辑",
+            "timestamp": "2026-12-05T11:00:00+08:00",
+            "versions": [],
+            "review_context": null,
+            "active_version": null,
+            "parent_id": null
+          }
+        ],
+        "archive": []
+      },
       "needs_review": false,
       "author": "林舟",
       "timestamp": "2026-12-05T10:15:00+08:00",
@@ -214,9 +140,171 @@
           "timestamp": "2026-12-04T14:30:00+08:00",
           "note": "建议同时提醒读者可以查看旧稿。",
           "proposal": "先读调整理由，再对照旧稿。",
-          "delete_empty": false
+          "delete_empty": false,
+          "draft": {
+            "format": "inline-review",
+            "version": 6,
+            "text": "先读调整理由，再对照旧稿。",
+            "reviews": [
+              {
+                "id": "a3f509b800d345f1b39f757d3a9e7127",
+                "start": 2,
+                "end": 6,
+                "note": "第 2 版的子批注。只采用父级时，此条会迁移到正文。",
+                "proposal": "调整依据",
+                "delete_empty": false,
+                "needs_review": false,
+                "author": "示例校对员",
+                "timestamp": "2026-12-04T16:00:00+08:00",
+                "versions": [],
+                "review_context": null,
+                "active_version": null,
+                "parent_id": null
+              }
+            ],
+            "archive": []
+          }
         }
-      ]
+      ],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "d40ff3c53eea45fa98b1da68d35d0583",
+      "start": 1247,
+      "end": 1251,
+      "note": "原来同时提到附件和汇总表，请复核是否只保留附件。",
+      "proposal": "核对附件清单",
+      "delete_empty": false,
+      "needs_review": true,
+      "author": "示例作者",
+      "timestamp": "2026-12-05T12:00:00+08:00",
+      "versions": [],
+      "review_context": "核对附件与汇总表",
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "966dcbd1935c4d7aafa61a7cbb07318d",
+      "start": 1353,
+      "end": 1363,
+      "note": "补足通报中的落点范围，地点更精确。",
+      "proposal": "着陆于内蒙古四子王旗预定区域",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例新闻编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "1a25f2043b904259a1c82463e7c1c66d",
+      "start": 1368,
+      "end": 1387,
+      "note": "导语已经交代月背样品，这里可压缩表述。",
+      "proposal": "实现了人类首次月背采样返回",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例新闻编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "28f759f930334ecc9f399c751a141f09",
+      "start": 1401,
+      "end": 1409,
+      "note": "这是通报当日的后续安排，保留计划时态。",
+      "proposal": "",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例新闻编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "838c45b46c8b4c54a8ff546722c56988",
+      "start": 1592,
+      "end": 1599,
+      "note": "试用更强的动词，比较改后是否损失原句的舒缓节奏。",
+      "proposal": "冷風灌進船艙",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例文学编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "d521586dde054504b1c8d937ee522e97",
+      "start": 1600,
+      "end": 1604,
+      "note": "拟声承接风入船舱的动作，建议保留。",
+      "proposal": "",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例文学编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "86f3195a9e1a41db9d5155cf84f82232",
+      "start": 1780,
+      "end": 1797,
+      "note": "把决定事项明确写成下次例会的议程。",
+      "proposal": "确定6月21日例会讨论两项议题，即",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例纪要编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "3e8b9b9be14e4da09aaf5ac5746764b0",
+      "start": 1858,
+      "end": 1868,
+      "note": "此处是讨论过程，可与上一段的议程决定区分。",
+      "proposal": "就委员意见和提问作出回应",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例纪要编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
+    },
+    {
+      "id": "127f8ace03d84b558b81944eb23c0adb",
+      "start": 1898,
+      "end": 1909,
+      "note": "这是政府回应和跟进方向，避免把建议写成已经落实的决定。",
+      "proposal": "",
+      "delete_empty": false,
+      "needs_review": false,
+      "author": "示例纪要编辑",
+      "timestamp": "2026-12-05T11:00:00+08:00",
+      "versions": [],
+      "review_context": null,
+      "active_version": null,
+      "parent_id": null
     }
-  ]
+  ],
+  "archive": []
 }

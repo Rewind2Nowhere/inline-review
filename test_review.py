@@ -5,13 +5,14 @@ from tkinter import ttk
 from tkinter.font import nametofont
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 from app import Editor
-from history_ui import find_versions
+from history_ui import find_versions, open_history
 from model import Document, load_plain, versions_of
 from paper_menu import DISABLED, HOVER, PAPER, PaperMenu
-from word_io import export_docx, load_docx
+from word_io import WORD, export_docx, load_docx
 
 
 class ModelTests(unittest.TestCase):
@@ -29,8 +30,8 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(find_versions(doc, "许宁", "2026-12-04T15:00:00+08:00"), [])
         doc.apply([item])
         restored = Document.deserialize(doc.serialize())
-        self.assertEqual([(match.revision.author, match.active) for match in find_versions(restored)],
-                         [("林舟", False), ("许宁", False), ("林舟", False)])
+        self.assertEqual([(match.revision.author, match.active, match.number) for match in find_versions(restored)],
+                         [("林舟", False, 3)])
         with self.assertRaises(ValueError):
             find_versions(restored, start="2026-12-06", end="2026-12-04")
 
@@ -85,6 +86,46 @@ class ModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Word 格式无法保存"):
                 export_docx(path, "非法\x0c字符")
             self.assertEqual(path.read_bytes(), before)
+
+    def test_native_word_comments_keep_overlapping_multiline_anchors(self):
+        doc = Document("甲😀乙\t丙\n第二行。")
+        first = doc.add(1, 7)
+        first.revise("许宁", "核对原句", "拟议文本", False, "2026-12-04T14:30:00+08:00")
+        first.draft = Document(first.proposal)
+        child = first.draft.add(0, 2)
+        child.note = "子批注内容"
+        second = doc.add(4, 9)
+        second.mark_for_review(doc.text[second.start:second.end])
+        second.note = "另一条意见"
+        prefix = f"{{{WORD}}}"
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "带批注.docx")
+            export_docx(path, doc.text, doc.reviews)
+            self.assertEqual(load_docx(path).text, doc.text)
+            with ZipFile(path) as package:
+                self.assertIn(b'/comments', package.read('word/_rels/document.xml.rels'))
+                self.assertIn(b'.comments+xml', package.read('[Content_Types].xml'))
+                body = ET.fromstring(package.read('word/document.xml')).find(prefix + 'body')
+                comments = ET.fromstring(package.read('word/comments.xml'))
+            actual = {}
+            offset = 0
+            for paragraph in body.findall(prefix + 'p'):
+                for node in paragraph.iter():
+                    name = node.tag.removeprefix(prefix)
+                    if name in ('commentRangeStart', 'commentRangeEnd', 'commentReference'):
+                        actual.setdefault(node.get(prefix + 'id'), {})[name] = offset
+                    elif name == 't':
+                        offset += len(node.text or '')
+                    elif name == 'tab':
+                        offset += 1
+                offset += 1
+            for identifier, review in enumerate((first, second)):
+                self.assertEqual(actual[str(identifier)], {'commentRangeStart': review.start,
+                                  'commentRangeEnd': review.end, 'commentReference': review.end})
+            self.assertEqual(comments[0].get(prefix + 'author'), '许宁')
+            self.assertEqual(comments[0].get(prefix + 'date'), '2026-12-04T06:30:00Z')
+            self.assertIn('子批注内容', ''.join(comments[0].itertext()))
+            self.assertIn('待复核', ''.join(comments[1].itertext()))
 
     def test_legacy_tree_and_overlapping_siblings(self):
         doc = Document("0123456789abcdef")
@@ -193,7 +234,7 @@ class EditorTests(unittest.TestCase):
     def tearDown(self):
         self.root.destroy()
 
-    def save_dialog(self, note, proposal, confirm=False):
+    def save_dialog(self, note, proposal, confirm=False, new_version=False):
         dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
         boxes = [w for panel in dialog.winfo_children() for w in panel.winfo_children() if isinstance(w, tk.Text)]
         boxes[0].insert("1.0", note)
@@ -202,7 +243,8 @@ class EditorTests(unittest.TestCase):
             next(w for panel in dialog.winfo_children() for w in panel.winfo_children()
                  if isinstance(w, tk.Checkbutton) and "已核对" in w.cget("text")).invoke()
         buttons = dialog.winfo_children()[-1].winfo_children()
-        next(w for w in buttons if w.cget("text") == "保存批注").invoke()
+        label = "保存批注为新版本" if new_version else "保存批注"
+        next(w for w in buttons if w.cget("text") == label).invoke()
         self.root.update()
 
     def click_underline(self, tag, count=2, start=1000):
@@ -310,7 +352,8 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(parent.author, app.reviewer)
         self.assertEqual(doc.text, "雨后，河岸很湿。")
         app.activate(parent.id)
-        app.apply_current(parent.id)
+        with patch("app.messagebox.askokcancel", return_value=True):
+            app.apply_current(parent.id)
         self.assertEqual(doc.text, "雨后，小径积了水。")
 
     def test_batch_applies_nested_before_parent(self):
@@ -743,6 +786,12 @@ class EditorTests(unittest.TestCase):
         self.assertIn("四个菜单靠左", app.doc.text)
         self.assertIn("Word 正文往返", app.doc.text)
         self.assertIn("多人版本实例", app.doc.text)
+        self.assertIn("保存批注为新版本", app.doc.text)
+        self.assertIn("保存按钮固定在底部", app.doc.text)
+        self.assertIn("导出 Word（含批注）", app.doc.text)
+        pending = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "核对附件")
+        self.assertTrue(pending.needs_review)
+        self.assertEqual(pending.review_context, "核对附件与汇总表")
         example_matches = find_versions(app.doc, "许宁", "2026-12-04T00:00:00+08:00", "2026-12-05T23:59:59+08:00")
         self.assertEqual([(match.excerpt, match.number) for match in example_matches], [("多人版本实例", 2)])
         self.assertTrue(app.doc.text.startswith("行间批注　示例与使用说明"))
@@ -896,6 +945,151 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(dialog.call_args.kwargs["defaultextension"], ".docx")
             self.assertEqual(load_docx(destination).text, app.doc.text)
             self.assertEqual(original.read_bytes(), original_bytes)
+            annotated = Path(folder, "批注.docx")
+            with patch("app.filedialog.asksaveasfilename", return_value=str(annotated)):
+                files.invoke("导出 Word（含批注）…")
+            with ZipFile(annotated) as package:
+                self.assertIn("word/comments.xml", package.namelist())
+            with ZipFile(destination) as package:
+                self.assertNotIn("word/comments.xml", package.namelist())
+
+    def test_local_edit_preserves_other_paragraphs_and_matches_full_projection(self):
+        app, body = self.editor, self.body
+        paragraph = "甲乙丙丁 Emoji😀 戊己庚辛。" * 10
+        doc = Document(paragraph + "\n" + paragraph + "\n" + paragraph)
+        for number in range(3):
+            start = number * (len(paragraph) + 1) + 9
+            review = doc.add(start, start + 35)
+            review.note = "注意原文 " * 15
+            review.proposal = "中文 revised text " * 14
+        app.set_document(doc)
+        self.root.update()
+        unaffected = {before for offset, before, _ in body.slots if offset > len(paragraph)}
+        body.insert("1.0", "新 A😀")
+        self.assertTrue(unaffected.issubset(body.mark_names()))
+        body.delete(body.display(48), body.display(52))
+        body.insert(body.display(len(paragraph) + 5), "附")
+        rendered = body.get("1.0", "end-1c")
+        underlines = tuple(map(str, body.tag_ranges("review")))
+        self.assertTrue(all(body.source(body.display(index)) == index for index in (0, 60, 160, 200, len(doc.text))))
+        app.redraw()
+        self.assertEqual(body.get("1.0", "end-1c"), rendered)
+        self.assertEqual(tuple(map(str, body.tag_ranges("review"))), underlines)
+
+    def test_reanchor_keeps_original_context_until_user_confirms(self):
+        app, body = self.editor, self.body
+        doc = Document("甲乙丙丁戊己庚辛。")
+        applied = doc.add(0, 4)
+        applied.proposal = "新句"
+        other = doc.add(2, 6)
+        other.note = "旧意见"
+        other.proposal = "原建议"
+        app.set_document(doc)
+        app.apply_current(applied.id)
+        self.assertEqual(other.review_context, "丙丁戊己")
+        self.assertEqual(Document.deserialize(doc.serialize()).get(other.id).review_context, "丙丁戊己")
+        app.activate(other.id, focus_note=True)
+        window = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        sheet = next(w for w in window.winfo_children() if any(isinstance(child, tk.Text) for child in w.winfo_children()))
+        panes = next(w for w in sheet.winfo_children() if len(w.winfo_children()) == 2
+                     and all(any(isinstance(grandchild, tk.Text) for grandchild in child.winfo_children())
+                             for child in w.winfo_children()))
+        values = [box.get("1.0", "end-1c") for child in panes.winfo_children() for box in child.winfo_children()
+                  if isinstance(box, tk.Text)]
+        self.assertEqual(values, ["丙丁戊己", "戊己"])
+        actions = window.winfo_children()[-1]
+        reanchor = next(w for w in actions.winfo_children() if w.cget("text") == "保存并重新选区…")
+        version = next(w for w in actions.winfo_children() if w.cget("text") == "保存批注为新版本")
+        self.assertIsInstance(reanchor, tk.Button)
+        for option in ("bg", "fg", "relief", "activebackground"):
+            self.assertEqual(reanchor.cget(option), version.cget(option))
+        editor_note = next(w for w in sheet.winfo_children() if isinstance(w, tk.Text))
+        editor_note.insert("end-1c", "补记")
+        reanchor.invoke()
+        self.assertEqual(app.reanchor_target, other.id)
+        self.assertEqual(other.note, "旧意见补记")
+        body.tag_add("sel", body.display(2), body.display(5, "left"))
+        body.focus_force()
+        body.event_generate("<Return>")
+        self.assertEqual(doc.text[other.start:other.end], "戊己庚")
+        self.assertTrue(other.needs_review)
+        self.assertEqual(other.review_context, "丙丁戊己")
+        self.assertEqual(other.proposal, "原建议")
+        self.save_dialog("", "", confirm=True)
+        self.assertFalse(other.needs_review)
+        self.assertIsNone(other.review_context)
+
+    def test_edit_dialog_can_save_current_or_keep_an_explicit_version(self):
+        app, body = self.editor, self.body
+        doc = Document("同一处原文。")
+        app.set_document(doc)
+        body.tag_add("sel", "1.0", "1.3")
+        app.add_review()
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        checkpoint = next(w for w in dialog.winfo_children()[-1].winfo_children()
+                          if w.cget("text") == "保存批注为新版本")
+        self.assertEqual(checkpoint.cget("state"), "disabled")
+        self.save_dialog("批注", "初稿")
+        item = doc.reviews[0]
+
+        app.activate(item.id, focus_note=True)
+        self.save_dialog("", "润色后的")
+        self.assertEqual([(version.author, version.proposal) for version in versions_of(item)],
+                         [(app.reviewer, "润色后的初稿")])
+
+        app.activate(item.id, focus_note=True)
+        self.save_dialog("", "下一版：", new_version=True)
+        self.assertEqual([version.proposal for version in versions_of(item)], ["润色后的初稿", "下一版：润色后的初稿"])
+        self.assertEqual(len(doc.reviews), 1)
+
+        app.activate(item.id, focus_note=True)
+        self.save_dialog("", "", new_version=True)
+        self.assertEqual(len(versions_of(item)), 3)
+        self.assertEqual(Document.deserialize(doc.serialize()).get(item.id).versions, item.versions)
+
+    def test_edit_dialog_keeps_its_footer_visible_at_minimum_size(self):
+        app = self.editor
+        app.open_sample()
+        long_review = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "悬停长文示例")
+        pending = next(item for item in app.doc.reviews if item.needs_review)
+        for item, preferred_height in ((long_review, 610), (pending, 715)):
+            app.activate(item.id, focus_note=True)
+            self.root.update()
+            window = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            actions = window.winfo_children()[-1]
+            self.assertGreaterEqual(window.winfo_height(), min(preferred_height, window.winfo_screenheight() - 90))
+            for width, height in ((window.winfo_width(), window.winfo_height()), window.minsize()):
+                window.geometry(f"{width}x{height}")
+                self.root.update()
+                for control in actions.winfo_children():
+                    self.assertTrue(control.winfo_ismapped())
+                    self.assertEqual(control.winfo_height(), control.winfo_reqheight())
+                    bottom = control.winfo_rooty() - window.winfo_rooty() + control.winfo_height()
+                    self.assertLessEqual(bottom, window.winfo_height())
+            window.destroy()
+
+    def test_nested_reanchor_accepts_only_its_own_parent_proposal(self):
+        app, body = self.editor, self.body
+        doc = Document("整段正文。")
+        parent = doc.add(0, 4)
+        parent.proposal = "甲乙丙丁"
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(0, 1)
+        child.note = "复核原稿"
+        child.mark_for_review("原范围")
+        app.set_document(doc)
+        app.begin_reanchor(child.id)
+        body.tag_add("sel", body.display(0), body.display(2, "left"))
+        app.confirm_reanchor()
+        self.assertEqual(app.reanchor_target, child.id)
+        self.assertEqual((child.start, child.end), (0, 1))
+        body.tag_remove("sel", "1.0", "end")
+        mark = next(mark for item, _, _, mark, _ in body.runs if item is parent)
+        body.tag_add("sel", f"{mark} +2 chars", f"{mark} +4 chars")
+        app.confirm_reanchor()
+        self.assertEqual((child.start, child.end), (2, 4))
+        self.assertEqual(parent.draft.text[child.start:child.end], "丙丁")
+        self.assertTrue(child.needs_review)
 
     def test_two_local_users_edit_one_node_and_find_versions(self):
         app, body = self.editor, self.body
@@ -945,6 +1139,91 @@ class EditorTests(unittest.TestCase):
             self.save_dialog("", "")
             self.assertEqual([(version.author, version.proposal) for version in versions_of(item)],
                              [("甲作者", "甲的改法"), ("乙作者", "乙的改法"), ("乙作者", "甲的改法")])
+
+    def test_example_switch_apply_save_and_undo(self):
+        app = self.editor
+        app.toolbar_menus["文件"].invoke("打开示例")
+        doc = app.doc
+        item = next(review for review in doc.reviews if doc.text[review.start:review.end] == "多人版本实例")
+        original = doc.serialize()
+        chosen = versions_of(item)[1]
+        selected_child = chosen.draft.reviews[0].id
+        discarded_child = item.draft.reviews[0].id
+        historical = find_versions(doc, "示例校对员")[0]
+        self.assertFalse(historical.active)
+        self.assertIn("第 2 版", historical.branch)
+        open_history(app, item.id)
+        finder = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        content = finder.winfo_children()[0]
+        table = next(w for w in content.winfo_children() if isinstance(w, ttk.Treeview))
+        target = next(row for row in table.get_children() if table.item(row, "values")[0] == "许宁")
+        table.selection_set(target)
+        self.root.update()
+        switch = next(button for panel in content.winfo_children() for button in panel.winfo_children()
+                      if isinstance(button, ttk.Button) and button.cget("text") == "切换到此版本")
+        switch.invoke()
+        self.assertFalse(finder.winfo_exists())
+        self.assertEqual((item.author, item.timestamp, item.proposal), (chosen.author, chosen.timestamp, chosen.proposal))
+        self.assertEqual(len(versions_of(item)), 3)
+        self.assertIsNotNone(app.locate(selected_child))
+        self.assertIsNone(app.locate(discarded_child))
+        with TemporaryDirectory() as folder:
+            path = Path(folder, "交换稿.ireview")
+            doc.save(path)
+            reopened = Document.load(path)
+            self.assertEqual(reopened.serialize(), doc.serialize())
+            self.assertTrue(find_versions(reopened, "许宁")[0].current)
+            with patch("app.messagebox.askokcancel", return_value=True):
+                app.apply_current(item.id)
+            self.assertTrue(doc.text.startswith(chosen.proposal, item.start))
+            self.assertIsNotNone(doc.get(selected_child))
+            doc.save(path)
+            reopened = Document.load(path)
+            used = find_versions(reopened, "许宁")[0]
+            self.assertEqual((used.number, used.active), (2, False))
+            self.assertEqual(used.item.versions, [])
+            self.assertFalse(find_versions(reopened, "示例责任编辑"))
+        app.undo_edit()
+        self.assertEqual(app.doc.get(item.id).draft.reviews[0].id, selected_child)
+        app.undo_edit()
+        self.assertEqual(app.doc.serialize(), original)
+
+    def test_applying_child_version_prunes_alternatives_from_new_parent_history(self):
+        app = self.editor
+        doc = Document("正文")
+        parent = doc.add(0, 2)
+        parent.revise("甲", "父批注", "父稿", False)
+        parent.draft = Document(parent.proposal)
+        child = parent.draft.add(1, 2)
+        child.revise("甲", "采用", "旧稿", False)
+        child.revise("乙", "弃用", "新稿", False)
+        child.draft = Document(child.proposal)
+        child.draft.add(0, 1).revise("丙", "弃用的子批注", "另", False)
+        child.select_version(1)
+        app.set_document(doc)
+        with patch("app.messagebox.askokcancel", return_value=True):
+            app.apply_current(child.id)
+        restored = Document.deserialize(doc.serialize())
+        self.assertEqual(parent.proposal, "父旧稿")
+        self.assertEqual(len(parent.versions), 1)
+        self.assertEqual(parent.versions[0].draft.get(child.id).versions, [])
+        self.assertEqual(find_versions(restored, "乙"), [])
+        self.assertEqual(find_versions(restored, "丙"), [])
+
+    def test_apply_example_branch_retains_selected_author_and_version(self):
+        app = self.editor
+        app.toolbar_menus["文件"].invoke("打开示例")
+        item = next(review for review in app.doc.reviews
+                    if app.doc.text[review.start:review.end] == "多人版本实例")
+        app.switch_review_version(item.id, 2)
+        with patch("app.messagebox.askokcancel", return_value=True):
+            app.apply_branch(item.id)
+        reopened = Document.deserialize(app.doc.serialize())
+        self.assertTrue(reopened.text.startswith("先读调整依据，再对照旧稿。", item.start))
+        applied = find_versions(reopened, "许宁")[0]
+        self.assertEqual((applied.number, applied.item.reason), (2, "applied"))
+        self.assertEqual(len(applied.item.draft.archive), 1)
+        self.assertFalse(find_versions(reopened, "示例责任编辑"))
 
 
 if __name__ == "__main__":

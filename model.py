@@ -1,6 +1,7 @@
 """Document, range edits and the versioned project file."""
 
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field
 import codecs
 from datetime import datetime, timezone
 import json
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 
 FORMAT = "inline-review"
-VERSION = 4
+VERSION = 6
 
 
 def normalize(text):
@@ -25,10 +26,22 @@ class Revision:
     note: str
     proposal: str
     delete_empty: bool
+    draft: "Document | None" = None
 
 
 def versions_of(review):
-    return (*review.versions, Revision(review.author, review.timestamp, review.note, review.proposal, review.delete_empty))
+    position = review.active_version if review.active_version is not None else len(review.versions)
+    return (*review.versions[:position], current_revision(review), *review.versions[position:])
+
+
+def current_revision(review):
+    return Revision(review.author, review.timestamp, review.note, review.proposal, review.delete_empty, review.draft)
+
+
+def version_number(review):
+    if isinstance(review, ArchivedReview) and review.applied_version is not None:
+        return review.applied_version
+    return review.active_version + 1 if review.active_version is not None else len(review.versions) + 1
 
 
 @dataclass
@@ -45,18 +58,48 @@ class Review:
     author: str = ""
     timestamp: str = ""
     versions: list[Revision] = field(default_factory=list)
+    review_context: str | None = None
+    active_version: int | None = None
 
-    def revise(self, author, note, proposal, delete_empty, timestamp=None):
-        old = (self.note, self.proposal, self.delete_empty)
-        if old == (note, proposal, delete_empty):
+    def mark_for_review(self, excerpt):
+        if self.review_context is None:
+            self.review_context = excerpt
+        self.needs_review = True
+
+    def confirm_context(self):
+        self.needs_review = False
+        self.review_context = None
+
+    def revise(self, author, note, proposal, delete_empty, timestamp=None, *, overwrite_own=False, checkpoint=False,
+               previous=None, base=None):
+        prior = previous or self
+        old = (prior.note, prior.proposal, prior.delete_empty)
+        different_draft = base is not None and base.draft is not self.draft
+        if old == (note, proposal, delete_empty) and not checkpoint and not different_draft:
             return False
-        if self.author or self.timestamp or any(old):
-            self.versions.append(Revision(self.author, self.timestamp, *old))
+        keep_previous = checkpoint or base is not None or not overwrite_own or self.author != author
+        if keep_previous and (self.author or self.timestamp or any(old)):
+            self.versions.insert(version_number(self) - 1, previous or deepcopy(current_revision(self)))
+            self.active_version = None
+        if different_draft:
+            self.draft = deepcopy(base.draft)
         self.note = note
         self.set_proposal(proposal)
         self.delete_empty = delete_empty
         self.author = author
         self.timestamp = timestamp or datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        return True
+
+    def select_version(self, number):
+        if number == version_number(self) or not 1 <= number <= len(self.versions) + 1:
+            return False
+        versions = list(versions_of(self))
+        selected = versions.pop(number - 1)
+        self.versions = versions
+        self.active_version = number - 1 if number <= len(versions) else None
+        self.author, self.timestamp = selected.author, selected.timestamp
+        self.note, self.proposal, self.delete_empty = selected.note, selected.proposal, selected.delete_empty
+        self.draft = selected.draft
         return True
 
     def set_proposal(self, value):
@@ -95,6 +138,9 @@ class ArchivedReview:
     author: str = ""
     timestamp: str = ""
     versions: list[Revision] = field(default_factory=list)
+    review_context: str | None = None
+    active_version: int | None = None
+    applied_version: int | None = None
 
 
 @dataclass
@@ -132,10 +178,13 @@ class Document:
         return review
 
     def _archive(self, review, parent_id, reason):
+        applied = reason == "applied"
         self.archive.append(ArchivedReview(
             review.id, parent_id, self.text[review.start:review.end],
             review.note, review.proposal, review.delete_empty, reason,
-            review.draft, review.needs_review, review.author, review.timestamp, list(review.versions),
+            review.draft, review.needs_review, review.author, review.timestamp,
+            [] if applied else list(review.versions), review.review_context, None if applied else review.active_version,
+            version_number(review) if applied else None,
         ))
 
     def dismiss(self, review_id):
@@ -150,6 +199,16 @@ class Document:
         if review is not None:
             removed = {review_id, *(child.id for child, _ in self.legacy_children(review))}
             self.reviews = [item for item in self.reviews if item.id not in removed]
+
+    def reanchor(self, review, start, end):
+        self.check_reanchor(review, start, end)
+        review.start, review.end = start, end
+
+    def check_reanchor(self, review, start, end):
+        if self.get(review.id) is not review or not 0 <= start < end <= len(self.text):
+            raise ValueError("请在原来的文字层选中一段连续文字。")
+        if any(item is not review and (item.start, item.end) == (start, end) for item in self.reviews):
+            raise ValueError("这个范围已属于另一条批注。请选择不同的范围。")
 
     def replace(self, start, end, replacement, applied_id=None):
         """Rebase intact anchors and archive anchors consumed or cut by the edit."""
@@ -184,7 +243,7 @@ class Document:
                 else:
                     review.start = start + len(replacement)
                     review.end += delta
-                review.needs_review = True
+                review.mark_for_review(self.text[left:right])
             elif left <= start and end <= right and right + delta > left:
                 review.end += delta
             else:
@@ -230,7 +289,7 @@ class Document:
                 if found >= 0 and review.proposal.find(excerpt, found + 1, end) == -1:
                     begin, end = found, found + len(excerpt)
                 else:
-                    child.needs_review = True
+                    child.mark_for_review(excerpt)
             mapped[child.id] = (begin, end)
             child.start, child.end = review.start + begin, review.start + end
             if parent == review.id:
@@ -262,6 +321,8 @@ class Document:
                 migrated_ids = {child.id for child in legacy}
                 self.reviews = [item for item in self.reviews if item.id not in migrated_ids]
             self.replace(review.start, review.end, review.proposal, review.id)
+            review.versions.clear()
+            review.active_version = None
             applied += 1
             self.reviews.extend(legacy)
             promoted += len(legacy)
@@ -276,13 +337,18 @@ class Document:
         return applied, promoted
 
     def serialize(self):
+        def with_draft(item):
+            row = vars(item).copy()
+            if item.draft is None:
+                row.pop("draft")
+            else:
+                row["draft"] = item.draft.serialize()
+            return row
+
         def record(review):
-            row = vars(review).copy()
-            row.pop("draft")
+            row = with_draft(review)
             row.pop("legacy_parent", None)
-            row["versions"] = [asdict(version) for version in review.versions]
-            if review.draft is not None:
-                row["draft"] = review.draft.serialize()
+            row["versions"] = [with_draft(version) for version in review.versions]
             return row
         return {
             "format": FORMAT, "version": VERSION, "text": self.text,
@@ -296,7 +362,7 @@ class Document:
 
     @classmethod
     def deserialize(cls, data, depth=0):
-        if depth > 60 or not isinstance(data, dict) or data.get("format") != FORMAT or data.get("version") not in (1, 2, 3, VERSION):
+        if depth > 60 or not isinstance(data, dict) or data.get("format") != FORMAT or data.get("version") not in (1, 2, 3, 4, 5, VERSION):
             raise ValueError("项目格式或版本无法识别。")
         text = data.get("text")
         records, history = data.get("reviews"), data.get("archive")
@@ -326,7 +392,7 @@ class Document:
             return draft
 
         def revision_info(row):
-            def read_revision(value):
+            def read_revision(value, include_draft=False):
                 if not isinstance(value, dict):
                     raise ValueError("批注版本格式无效。")
                 author, timestamp = value.get("author", ""), value.get("timestamp", "")
@@ -340,14 +406,20 @@ class Document:
                             raise ValueError()
                     except ValueError as exc:
                         raise ValueError("批注时间戳须含有效的时区。") from exc
-                return Revision(author, timestamp, note, proposal, delete_empty)
+                return Revision(author, timestamp, note, proposal, delete_empty, draft_for(value) if include_draft else None)
 
             current = read_revision(row)
             history = row.get("versions", [])
             if not isinstance(history, list):
                 raise ValueError("批注版本列表无效。")
-            return {"author": current.author, "timestamp": current.timestamp,
-                    "versions": [read_revision(version) for version in history]}
+            active_version = row.get("active_version")
+            if active_version is not None and (type(active_version) is not int or not 0 <= active_version < len(history)):
+                raise ValueError("当前批注版本超出范围。")
+            context = row.get("review_context")
+            if context is not None and not valid_string(context):
+                raise ValueError("批注中的原选区无效。")
+            return {"author": current.author, "timestamp": current.timestamp, "review_context": context,
+                    "versions": [read_revision(version, True) for version in history], "active_version": active_version}
 
         for row in records:
             start, end = row.get("start"), row.get("end")
@@ -364,9 +436,14 @@ class Document:
             if (not valid_string(row.get("excerpt")) or row.get("reason") not in
                     ("applied", "covered", "anchor-edited", "dismissed")):
                 raise ValueError("项目中的归档记录无效。")
+            applied_version = row.get("applied_version")
+            if applied_version is not None and (type(applied_version) is not int or applied_version < 1
+                                                or row["reason"] != "applied" or row.get("versions")):
+                raise ValueError("归档中的应用版本无效。")
             doc.archive.append(ArchivedReview(row["id"], row["parent_id"], row["excerpt"],
                                                row["note"], row["proposal"], row["delete_empty"], row["reason"],
-                                               draft_for(row), row.get("needs_review", False), **revision_info(row)))
+                                               draft_for(row), row.get("needs_review", False),
+                                               applied_version=applied_version, **revision_info(row)))
         return doc
 
     def save(self, path):

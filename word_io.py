@@ -1,5 +1,8 @@
 """Exchange manuscript text with WordprocessingML packages."""
 
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from datetime import datetime, timezone
 from io import BytesIO
 from posixpath import normpath
 import re
@@ -105,21 +108,78 @@ def word_styles():
     return styles
 
 
-def export_docx(path, text):
+def append_run(paragraph, text):
+    if text:
+        run = word_element(paragraph, "r")
+        for index, value in enumerate(text.split("\t")):
+            if index:
+                word_element(run, "tab")
+            if value:
+                ET.SubElement(run, "w:t", {XML_SPACE: "preserve"}).text = value
+
+
+def comment_lines(review, level=1):
+    if review.needs_review:
+        yield "状态：待复核"
+    if review.note:
+        yield "批注：" + review.note
+    if review.proposal or review.delete_empty:
+        yield "修改建议：" + (review.proposal or "删除原文")
+    if review.draft:
+        for child, _, depth in review.draft.tree():
+            excerpt = review.draft.text[child.start:child.end]
+            child_level = level + depth + 1
+            yield f"第 {child_level} 层子批注（{child.author or '未署名'}） · {excerpt}"
+            yield from comment_lines(child, child_level)
+
+
+def word_comments(reviews, length):
+    comments = ET.Element("w:comments", {"xmlns:w": WORD})
+    starts, ends = defaultdict(list), defaultdict(list)
+    for review in reviews:
+        text = normalize("\n".join(comment_lines(review)))
+        if not text or not 0 <= review.start < review.end <= length:
+            continue
+        if INVALID_XML.search(text) or not valid_string(text):
+            raise ValueError("批注包含 Word 格式无法保存的字符。")
+        comment_id = str(len(comments))
+        author = review.author or "未署名"
+        if INVALID_XML.search(author) or not valid_string(author):
+            raise ValueError("批注署名包含 Word 格式无法保存的字符。")
+        info = {"id": comment_id, "author": author}
+        if review.timestamp:
+            info["date"] = datetime.fromisoformat(review.timestamp).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        comment = word_element(comments, "comment", **info)
+        for line in text.split("\n"):
+            append_run(word_element(comment, "p"), line)
+        starts[review.start].append(comment_id)
+        ends[review.end].append(comment_id)
+    return comments, starts, ends
+
+
+def export_docx(path, text, reviews=()):
     text = normalize(text)
     if not valid_string(text) or INVALID_XML.search(text):
         raise ValueError("正文包含 Word 格式无法保存的字符。")
     document = ET.Element("w:document", {"xmlns:w": WORD})
     body = word_element(document, "body")
+    comments, starts, ends = word_comments(reviews, len(text))
+    boundaries = sorted(starts.keys() | ends.keys())
+    offset = 0
     for line in text.split("\n"):
         paragraph = word_element(body, "p")
-        if line:
-            run = word_element(paragraph, "r")
-            for index, value in enumerate(line.split("\t")):
-                if index:
-                    word_element(run, "tab")
-                if value:
-                    ET.SubElement(run, "w:t", {XML_SPACE: "preserve"}).text = value
+        cursor = 0
+        for point in boundaries[bisect_left(boundaries, offset):bisect_right(boundaries, offset + len(line))]:
+            column = point - offset
+            append_run(paragraph, line[cursor:column])
+            for identifier in ends.get(point, ()):
+                word_element(paragraph, "commentRangeEnd", id=identifier)
+                word_element(word_element(paragraph, "r"), "commentReference", id=identifier)
+            for identifier in starts.get(point, ()):
+                word_element(paragraph, "commentRangeStart", id=identifier)
+            cursor = column
+        append_run(paragraph, line[cursor:])
+        offset += len(line) + 1
     section = word_element(body, "sectPr")
     word_element(section, "pgSz", w="12240", h="15840")
     word_element(section, "pgMar", top="1440", right="1440", bottom="1440", left="1440",
@@ -134,11 +194,15 @@ def export_docx(path, text):
     ET.SubElement(root_links, "Relationship", Id="rId1", Type=OFFICE_REL + "/officeDocument", Target="word/document.xml")
     word_links = ET.Element("Relationships", xmlns=RELATIONS)
     ET.SubElement(word_links, "Relationship", Id="rId1", Type=OFFICE_REL + "/styles", Target="styles.xml")
+    parts = {"[Content_Types].xml": content, "_rels/.rels": root_links, "word/document.xml": document,
+             "word/styles.xml": word_styles(), "word/_rels/document.xml.rels": word_links}
+    if len(comments):
+        ET.SubElement(content, "Override", PartName="/word/comments.xml", ContentType=WORD_TYPE + ".comments+xml")
+        ET.SubElement(word_links, "Relationship", Id="rId2", Type=OFFICE_REL + "/comments", Target="comments.xml")
+        parts["word/comments.xml"] = comments
 
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as package:
-        for name, element in (("[Content_Types].xml", content), ("_rels/.rels", root_links),
-                              ("word/document.xml", document), ("word/styles.xml", word_styles()),
-                              ("word/_rels/document.xml.rels", word_links)):
+        for name, element in parts.items():
             package.writestr(name, ET.tostring(element, encoding="utf-8", xml_declaration=True))
     write_atomic(path, output.getvalue())

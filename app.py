@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from collections import Counter, defaultdict
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.font import Font, families
 
-from model import Document, Review, load_plain, normalize, valid_string, write_atomic
+from model import Document, Review, current_revision, load_plain, normalize, valid_string, version_number, write_atomic
 from paper_menu import PaperMenu
 from word_io import export_docx, load_docx
 from history_ui import open_history, timestamp_label
@@ -90,6 +90,7 @@ class Body(tk.Text):
                          font=app.writing_fonts[15][0], **line_spacing_options(app.type_layout["line_spacing"]))
         self.app = app
         self.slots = []
+        self.slot_artifacts = {}
         self.runs = []
         self.ellipses = {}
         self.hovered_ellipsis = None
@@ -136,10 +137,16 @@ class Body(tk.Text):
         index = self.index(index)
         if self.compare(index, ">", "end-1c"):
             index = self.index("end-1c")
+        left, right = 0, len(self.slots)
+        while left < right:
+            mid = (left + right) // 2
+            if self.compare(index, "<", self.slots[mid][1]):
+                right = mid
+            else:
+                left = mid + 1
         base, origin = 0, "1.0"
-        for slot, before, after in self.slots:
-            if self.compare(index, "<", before):
-                break
+        if left:
+            slot, _, after = self.slots[left - 1]
             if self.compare(index, "<=", after):
                 return slot
             base, origin = slot, after
@@ -147,11 +154,14 @@ class Body(tk.Text):
 
     def display(self, offset, side="right"):
         base, origin = 0, "1.0"
-        for slot, _, after in self.slots:
-            if offset < slot or (offset == slot and side == "left"):
-                break
-            base, origin = slot, after
+        position = self.slot_position(offset, include_equal=side != "left")
+        if position:
+            base, _, origin = self.slots[position - 1]
         return self.index(f"{origin} + {offset - base} chars")
+
+    def slot_position(self, offset, *, include_equal=False):
+        search = bisect_right if include_equal else bisect_left
+        return search(self.slots, offset, key=lambda slot: slot[0])
 
     def selection(self):
         ranges = self.tag_ranges("sel")
@@ -202,19 +212,35 @@ class Body(tk.Text):
             if mark.startswith("proj_"):
                 self.mark_unset(mark)
         for tag in self.tag_names():
-            if tag.startswith(("preview_row_", "ellipsis_")):
+            if tag.startswith(("preview_row_", "ellipsis_", "run_")):
                 self.tag_delete(tag)
         self.raw("delete", "1.0", "end")
         self.slots.clear()
+        self.slot_artifacts.clear()
         self.runs.clear()
         self.ellipses.clear()
         text = self.app.doc.text
         self.raw("insert", "1.0", text)
         style_latin(self, "1.0", text, "latin_body")
         self.layout_width = self.winfo_width()
-        self.preview_row_number = 0
+        self.preview_serial = 0
+        self.insert_previews(self.app.doc.tree())
+        self.paint_reviews()
+        self.mark_set("insert", self.display(caret))
+        self.yview(self.display(top))
+        if reveal == "card":
+            self.see(self.display(caret, "left"))
+        elif reveal == "caret":
+            self.see("insert")
+
+    def preview_name(self, prefix):
+        self.preview_serial += 1
+        return f"{prefix}_{self.preview_serial}"
+
+    def insert_previews(self, reviews):
+        text = self.app.doc.text
         rows = defaultdict(list)
-        for review, parent, _ in self.app.doc.tree():
+        for review, parent, _ in reviews:
             if (parent is not None and review.id not in self.app.visible_legacy) or review.id in self.app.hidden_roots:
                 continue
             index = review.start
@@ -228,27 +254,48 @@ class Body(tk.Text):
                 rows[slot].append((review, x))
                 index = next_row
         planned = self.plan_preview_rows(rows)
-        for number, (offset, items) in enumerate(sorted(planned.items(), reverse=True)):
+        for offset, items in sorted(planned.items(), reverse=True):
             if not items:
                 continue
             location = self.display(offset, "left")
-            before, after = f"proj_before_{number}", f"proj_after_{number}"
+            before, after = self.preview_name("proj_before"), self.preview_name("proj_after")
+            tags, run_marks = self.slot_artifacts[before] = ([], [])
             self.mark_set(before, location)
             self.mark_gravity(before, "left")
             self.mark_set(after, location)
             self.mark_gravity(after, "right")
             for item in items:
-                self.render_preview_row(after, item)
+                self.render_preview_row(after, item, tags, run_marks)
             if offset == len(text) or text[offset] != "\n":
                 self.raw("insert", after, "\n", ())
-            self.slots.insert(0, (offset, before, after))
-        self.paint_reviews()
+            self.slots.insert(self.slot_position(offset), (offset, before, after))
+
+    def replace_paragraph_projection(self, left, old_right, right, caret):
+        self.dismiss_hover()
+        begin, end = self.display(left, "left"), self.display(old_right)
+        first_slot = self.slot_position(left)
+        last_slot = self.slot_position(old_right, include_equal=True)
+        removed_runs = set()
+        for _, before, after in self.slots[first_slot:last_slot]:
+            tags, run_marks = self.slot_artifacts.pop(before)
+            removed_runs.update(run_marks)
+            self.mark_unset(before, after, *run_marks)
+            self.tag_delete(*tags)
+            for tag in tags:
+                self.ellipses.pop(tag, None)
+        self.runs = [run for run in self.runs if run[3] not in removed_runs]
+        delta = right - old_right
+        self.slots[first_slot:] = [(offset + delta, before, after) for offset, before, after in self.slots[last_slot:]]
+        text = self.app.doc.text[left:right]
+        self.raw("replace", begin, end, text, ())
+        style_latin(self, begin, text, "latin_body")
+        reviews = [row for row in self.app.doc.tree() if left <= row[0].start < row[0].end <= right]
+        self.insert_previews(reviews)
+        for review, parent, _ in reviews:
+            self.paint_review(review, parent)
+        self.tag_remove("sel", "1.0", "end")
         self.mark_set("insert", self.display(caret))
-        self.yview(self.display(top))
-        if reveal == "card":
-            self.see(self.display(caret, "left"))
-        elif reveal == "caret":
-            self.see("insert")
+        self.see("insert")
 
     def paint_reviews(self):
         for tag in self.tag_names():
@@ -258,19 +305,21 @@ class Body(tk.Text):
             for tag in ("review", "current"):
                 self.tag_remove(tag, "1.0", "end")
         for review, parent, _ in self.app.doc.tree():
-            if parent is not None and review.id not in self.app.visible_legacy:
-                continue
-            start = self.display(review.start)
-            tags = ("review", f"body_target_{review.id}")
-            if self.app.active == review.id:
-                tags += ("current",)
-            for slot, before, after in self.slots:
-                if review.start < slot < review.end:
-                    for tag in tags:
-                        self.tag_add(tag, start, before)
-                    start = after
+            self.paint_review(review, parent)
+
+    def paint_review(self, review, parent):
+        if parent is not None and review.id not in self.app.visible_legacy:
+            return
+        start = self.display(review.start)
+        tags = ("review", f"body_target_{review.id}")
+        if self.app.active == review.id:
+            tags += ("current",)
+        for _, before, after in self.slots[self.slot_position(review.start, include_equal=True):self.slot_position(review.end)]:
             for tag in tags:
-                self.tag_add(tag, start, self.display(review.end, "left"))
+                self.tag_add(tag, start, before)
+            start = after
+        for tag in tags:
+            self.tag_add(tag, start, self.display(review.end, "left"))
 
     def annotation_width(self, value):
         return measure_mixed(value, self.annotation_font, self.annotation_latin)
@@ -362,11 +411,11 @@ class Body(tk.Text):
             if (parent is None or child.id in self.app.visible_legacy) and child.start < right and child.end > cell.start:
                 yield child, max(cell.start, child.start), min(right, child.end)
 
-    def render_preview_row(self, at, row):
+    def render_preview_row(self, at, row, block_tags, run_marks):
         self.raw("insert", at, "\n", ())
         line = self.index(at)
-        tag = f"preview_row_{self.preview_row_number}"
-        self.preview_row_number += 1
+        tag = self.preview_name("preview_row")
+        block_tags.append(tag)
         self.tag_configure(tag, tabs=tuple(cell.x for cell in row.cells if cell.x), tabstyle="wordprocessor",
                            wrap="none", spacing1=0, spacing2=0, spacing3=1)
         for cell in row.cells:
@@ -375,8 +424,9 @@ class Body(tk.Text):
             tags = (row.kind, f"review_{cell.review.id}")
             index = self.index(at)
             if row.kind == "proposal" and cell.review.proposal and cell.value:
-                number = len(self.runs)
-                mark, run = f"proj_run_{number}", f"run_{number}"
+                mark, run = self.preview_name("proj_run"), self.preview_name("run")
+                block_tags.append(run)
+                run_marks.append(mark)
                 self.mark_set(mark, at)
                 self.mark_gravity(mark, "left")
                 self.raw("insert", at, cell.value, (*tags, run))
@@ -391,12 +441,13 @@ class Body(tk.Text):
                 self.raw("insert", at, cell.value, tags)
             style_latin(self, index, cell.value, "latin_annotation")
             if cell.ellipsis:
-                marker = f"ellipsis_{len(self.ellipses)}"
+                marker = self.preview_name("ellipsis")
+                block_tags.append(marker)
                 self.ellipses[marker] = (row.kind, cell.review)
                 self.raw("insert", at, "…", (*tags, marker))
         self.tag_add(tag, line, at)
         for child in row.children:
-            self.render_preview_row(at, child)
+            self.render_preview_row(at, child, block_tags, run_marks)
 
     def resize_rows(self, event):
         if event.width == self.layout_width or not self.app.doc.reviews:
@@ -637,6 +688,7 @@ class Editor:
         self.path = None
         self.name = "未命名"
         self.active = None
+        self.reanchor_target = None
         self.saved = self.doc.serialize()
         self.undo = []
         self.redo = []
@@ -774,6 +826,7 @@ class Editor:
             ("保存项目", self.save, "Ctrl+S"), ("项目另存为…", lambda: self.save(True), "Ctrl+Shift+S"),
             ("导出正文为 TXT / Markdown…", self.export, ""),
             ("导出正文为 Word (.docx)…", lambda: self.export(as_word=True), ""),
+            ("导出 Word（含批注）…", lambda: self.export(as_word=True, with_comments=True), ""),
             ("打开示例", self.open_sample, ""),
         ):
             files.add_command(label=label, command=command, accelerator=shortcut)
@@ -788,6 +841,7 @@ class Editor:
             ("查找批注与版本…", lambda: open_history(self), ""),
             ("设置用户名…", self.choose_reviewer, ""),
             ("批注树与归档", self.open_tree, "Ctrl+L"),
+            ("确认新选区", self.confirm_reanchor, "Enter"),
             ("下一条待改", self.next_pending, "F7"), ("上一条待改", lambda: self.next_pending(-1), "Shift+F7"),
         ):
             reviews.add_command(label=label, command=command, accelerator=shortcut)
@@ -813,6 +867,8 @@ class Editor:
             ("<Control-z>", self.undo_edit), ("<Control-y>", self.redo_edit),
         ):
             self.root.bind_class("ReviewShortcuts", keys, self.shortcut(command))
+        self.root.bind_class("ReviewShortcuts", "<Return>", self.reanchor_key)
+        self.root.bind_class("ReviewShortcuts", "<Escape>", self.cancel_reanchor_key)
         self.bind_shortcuts(self.root)
         self.bind_shortcuts(self.body)
 
@@ -960,6 +1016,9 @@ class Editor:
         self.file_caption.set(f"{self.name}   {'● 未保存' if dirty else ''}")
         self.root.title(f"{'* ' if dirty else ''}{self.name} · {TITLE}")
         items = list(self.review_rows())
+        if self.reanchor_target and not any(item.id == self.reanchor_target and item.needs_review for item, *_ in items):
+            self.reanchor_target = None
+        self.reviews_menu.entryconfigure("确认新选区", state="normal" if self.reanchor_target else "disabled")
         for label in ("应用所有一级批注", "应用所有一级批注及其子批注", "删除所有批注"):
             self.reviews_menu.entryconfigure(label, state="normal" if items else "disabled")
         pending = sum(item.applicable for item, *_ in items)
@@ -1030,19 +1089,32 @@ class Editor:
         if not spans:
             return
         start, end = spans[0]
+        paragraph = None
+        old_text = self.doc.text
+        if (len(spans) == 1 and "\n" not in content and "\n" not in old_text[start:end]
+                and self.body.layout_width == self.body.winfo_width()):
+            left = old_text.rfind("\n", 0, start) + 1
+            newline = old_text.find("\n", end)
+            right = len(old_text) if newline < 0 else newline
+            if not any(item.start < right + 1 and left < item.end and (item.start < left or item.end > right)
+                       for item in self.doc.reviews):
+                paragraph = (left, right, right + len(content) - (end - start))
         group = ("body", "insert" if start == end else "delete") if kind == "body" else None
         self.remember(group)
         archived = 0
         inline_visible = bool(self.body.slots)
         for first, last in reversed(spans):
             archived += self.doc.replace(first, last, content)
-            if not inline_visible:
+            if paragraph is None and not inline_visible:
                 self.body.raw("replace", self.body.display(first), self.body.display(last), content)
         if not self.locate(self.active):
             self.active = None
         if archived:
             self.status.set(f"正文已更新。{archived} 条失去完整选区的批注已移至归档。")
-        if inline_visible:
+        if paragraph is not None:
+            self.body.replace_paragraph_projection(*paragraph, start + len(content))
+            self.refresh()
+        elif inline_visible:
             self.redraw(start + len(content), "caret")
         else:
             self.body.tag_remove("sel", "1.0", "end")
@@ -1141,33 +1213,110 @@ class Editor:
         self.reviewer = value
         self.status.set(f"此后的批注版本将署名为「{value}」。")
 
+    def begin_reanchor(self, review_id):
+        row = self.locate(review_id)
+        if row and row[0].needs_review:
+            self.reanchor_target = review_id
+            self.activate(review_id)
+            layer = "父级修改稿" if row[4] else "正文"
+            self.status.set(f"在{layer}中拖选新范围，按 Enter 确认，Esc 取消。")
+
+    def reanchor_key(self, _event):
+        if self.reanchor_target:
+            self.confirm_reanchor()
+            return "break"
+
+    def cancel_reanchor_key(self, _event):
+        if self.reanchor_target:
+            self.reanchor_target = None
+            self.refresh()
+            self.status.set("已取消重新选区。")
+            return "break"
+
+    def confirm_reanchor(self):
+        row = self.locate(self.reanchor_target)
+        if not row:
+            return
+        review, _, _, doc, owners = row
+        proposal = self.body.proposal_selection()
+        if owners:
+            if not proposal or proposal[0] is not owners[-1]:
+                self.status.set("请在这条批注原来的父级修改稿中选择新范围。")
+                return
+            _, start, end = proposal
+        else:
+            if proposal:
+                self.status.set("请在正文中选择新范围。")
+                return
+            start, end = self.body.selection()
+        try:
+            doc.check_reanchor(review, start, end)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return
+        if (review.start, review.end) != (start, end):
+            self.remember()
+            doc.reanchor(review, start, end)
+        self.reanchor_target = None
+        self.activate(review.id, focus_note=True)
+        self.status.set("已调整选区。核对修改稿后可恢复待应用。")
+
+    def review_comparison(self, parent, original, current):
+        frame = tk.Frame(parent, bg=PAPER)
+        frame.pack(fill="x", pady=(0, 8))
+        for column, (caption, value) in enumerate((("调整前选区", original), ("当前选区", current))):
+            frame.columnconfigure(column, weight=1, uniform="review")
+            panel = tk.Frame(frame, bg=PAPER)
+            panel.grid(row=0, column=column, sticky="ew", padx=(0, 8) if not column else 0)
+            tk.Label(panel, text=caption, bg=PAPER, fg=ACCENT, anchor="w").pack(fill="x")
+            box = tk.Text(panel, height=3, width=22, wrap="char", bg=CARD, fg=INK,
+                          font=self.writing_fonts[11][0], padx=5, pady=5, relief="flat")
+            scroll = ttk.Scrollbar(panel, orient="vertical", command=box.yview)
+            scroll.pack(side="right", fill="y")
+            box.configure(yscrollcommand=scroll.set)
+            box.pack(fill="both", expand=True)
+            box.insert("1.0", value)
+            box.configure(state="disabled")
+
     def edit_review(self, doc, review, start, end, parent=None, source_version=None):
         window = tk.Toplevel(self.root, bg=CANVAS)
+        window.withdraw()
+        pending = bool(review and review.needs_review)
         heading = "编辑批注" if review else "新增批注"
         window.title(heading)
-        window.geometry("650x475")
-        window.minsize(470, 420)
         window.transient(self.root)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(1, weight=1)
         masthead = tk.Frame(window, bg="#6b4935", padx=24, pady=13)
-        masthead.pack(fill="x")
+        masthead.grid(row=0, column=0, sticky="ew")
         tk.Label(masthead, text=heading, bg="#6b4935", fg=PAPER,
                  font=(SERIF, 18, "bold"), anchor="w").pack(fill="x")
         sheet = tk.Frame(window, bg=PAPER, padx=19, pady=12,
                          highlightbackground=LINE, highlightthickness=1)
-        sheet.pack(expand=True, fill="both", padx=20, pady=(15, 10))
+        sheet.grid(row=1, column=0, sticky="nsew", padx=20, pady=(15, 10))
         ribbon = tk.Frame(sheet, bg=CARD, padx=11, pady=7, highlightbackground=LINE, highlightthickness=1)
         ribbon.pack(fill="x", pady=(0, 12))
         tk.Label(ribbon, text=self.tree_excerpt(doc.text[start:end]), bg=CARD, fg=INK,
                  font=(SERIF, 13), anchor="w").pack(fill="x")
         source = source_version or review
         if source:
-            version = "基于所选版本" if source_version else f"当前第 {len(review.versions) + 1} 版"
+            version = "基于所选版本" if source_version else f"当前第 {version_number(review)} 版"
             tk.Label(ribbon, text=f"{version} · {source.author or '未署名'} · {timestamp_label(source.timestamp)}",
                      bg=CARD, fg=MUTED, anchor="w").pack(fill="x", pady=(3, 0))
         tk.Label(sheet, text=f"保存时署名为「{self.reviewer}」", bg=PAPER, fg=MUTED,
                  anchor="w").pack(fill="x", pady=(0, 4))
+        if review:
+            if source_version:
+                save_hint = "基于所选版本保存时，会新增一版。"
+            elif review.author == self.reviewer:
+                save_hint = "「保存批注」更新你的当前版本，另存为新版本可保留这一版。"
+            else:
+                save_hint = "编辑他人的批注时，保存会新增一版并保留原记录。"
+            tk.Label(sheet, text=save_hint, bg=PAPER, fg=MUTED, anchor="w").pack(fill="x", pady=(0, 4))
         confirm = tk.BooleanVar(window, value=False)
-        if review and review.needs_review:
+        if pending:
+            self.review_comparison(sheet, review.review_context if review.review_context is not None else "此旧版批注未记录调整前选区。",
+                                   doc.text[start:end])
             tk.Checkbutton(sheet, text="已核对当前选区和修改稿，恢复待应用", variable=confirm,
                            bg=PAPER, activebackground=PAPER, fg=ACCENT, anchor="w").pack(fill="x", pady=(0, 7))
         boxes = []
@@ -1187,16 +1336,20 @@ class Editor:
             boxes.append(box)
         delete = tk.BooleanVar(window, value=source.delete_empty if source else False)
         actions = tk.Frame(window, bg=CANVAS)
-        actions.pack(fill="x", padx=20, pady=(2, 15))
+        actions.grid(row=2, column=0, sticky="ew", padx=20, pady=(2, 15))
+        actions.columnconfigure(0, weight=1)
         tk.Checkbutton(actions, text="修改留空时删除原文", variable=delete, bg=CANVAS,
-                       activebackground=CANVAS, fg=INK).pack(side="left")
+                       activebackground=CANVAS, fg=INK).grid(row=0, column=0, sticky="w")
 
-        def save_review():
+        def save_review(*, pick_range=False, new_version=False):
             note, proposal = (normalize(box.get("1.0", "end-1c")) for box in boxes)
             if not valid_string(note) or not valid_string(proposal):
                 messagebox.showerror("无法保存", "输入含有无效字符。", parent=window)
                 return
             if not (note or proposal or delete.get()):
+                if pick_range or new_version:
+                    messagebox.showwarning("检查批注内容", "请先保留批注、修改稿或明确的删除建议。", parent=window)
+                    return
                 if review is not None:
                     self.remember()
                     doc.dismiss(review.id)
@@ -1204,31 +1357,55 @@ class Editor:
                 window.destroy()
                 self.redraw()
                 return
-            if review and (note, proposal, delete.get()) == (review.note, review.proposal, review.delete_empty) and not confirm.get():
+            unchanged = (review and (note, proposal, delete.get()) == (review.note, review.proposal, review.delete_empty)
+                         and (source_version is None or source_version.draft is review.draft))
+            if unchanged and not new_version and (not confirm.get() or pick_range):
                 window.destroy()
-                self.body.focus_set()
+                if pick_range:
+                    self.begin_reanchor(review.id)
+                else:
+                    self.body.focus_set()
                 return
             self.remember()
             item = review or doc.add(start, end)
             if parent is not None:
                 parent.draft = doc
                 self.expanded.add(parent.id)
-            changed = item.revise(self.reviewer, note, proposal, delete.get())
-            if confirm.get():
-                item.needs_review = False
+            changed = item.revise(self.reviewer, note, proposal, delete.get(),
+                                  overwrite_own=source_version is None, checkpoint=new_version, base=source_version)
+            if confirm.get() and not pick_range:
+                item.confirm_context()
             window.destroy()
+            if pick_range:
+                self.begin_reanchor(item.id)
+                return
             self.activate(item.id, reveal=review is not None)
             if changed:
-                self.status.set(f"已保存第 {len(item.versions) + 1} 版，署名「{self.reviewer}」。")
+                self.status.set(f"已保存第 {version_number(item)} 版，署名「{self.reviewer}」。")
 
         tk.Button(actions, text="保存批注", command=save_review, bg=ACCENT, fg=PAPER,
-                  relief="flat", padx=15, pady=5, cursor="hand2").pack(side="right")
-        tk.Button(actions, text="取消", command=window.destroy, bg=PAPER, fg=INK,
-                  relief="flat", padx=13, pady=5, cursor="hand2").pack(side="right", padx=8)
+                  relief="flat", padx=15, pady=5, cursor="hand2").grid(row=1, column=3, pady=(6, 0))
+        secondary = dict(bg=PAPER, fg=INK, activebackground="#ead0a5", activeforeground=INK,
+                         relief="flat", padx=13, pady=5, cursor="hand2", disabledforeground=MUTED)
+        tk.Button(actions, text="保存批注为新版本", command=lambda: save_review(new_version=True),
+                  state="normal" if review else "disabled", **secondary).grid(row=1, column=2, padx=8, pady=(6, 0))
+        tk.Button(actions, text="取消", command=window.destroy, **secondary).grid(row=1, column=1, pady=(6, 0))
+        if pending:
+            tk.Button(actions, text="保存并重新选区…", command=lambda: save_review(pick_range=True), **secondary).grid(
+                row=0, column=1, columnspan=3, sticky="e"
+            )
         boxes[0].bind("<Tab>", self.shortcut(boxes[1].focus_set))
         boxes[1].bind("<Shift-Tab>", self.shortcut(boxes[0].focus_set))
         window.bind("<Escape>", self.shortcut(window.destroy))
         window.bind("<Control-Return>", self.shortcut(save_review))
+        window.update_idletasks()
+        available_width = max(1, window.winfo_screenwidth() - 48)
+        available_height = max(1, window.winfo_screenheight() - 90)
+        width = min(760 if pending else 720, available_width)
+        height = min(max(715 if pending else 610, window.winfo_reqheight()), available_height)
+        window.minsize(min(520, width), min(565 if pending else 490, height))
+        window.geometry(f"{width}x{height}")
+        window.deiconify()
         window.grab_set()
         boxes[0].focus_set()
 
@@ -1310,6 +1487,28 @@ class Editor:
         self.redraw()
         self.status.set(f"已删除 {count} 条批注，可按 Ctrl+Z 撤销。")
 
+    def switch_review_version(self, review_id, number):
+        row = self.locate(review_id)
+        if not row:
+            return
+        item = row[0]
+        if number == version_number(item) or not 1 <= number <= len(item.versions) + 1:
+            return
+        self.remember()
+        item.select_version(number)
+        self.activate(review_id)
+        self.status.set(f"已切换到第 {number} 版，署名「{item.author or '未署名'}」。")
+
+    def before_child_application(self, owner, children):
+        if owner is None:
+            return None
+        previous = deepcopy(current_revision(owner))
+        for child in children:
+            retained = previous.draft.get(child.id)
+            retained.versions.clear()
+            retained.active_version = None
+        return previous
+
     def apply_current(self, review_id=None):
         row = self.locate(review_id or self.body.caret_review_id())
         if row and row[0].needs_review:
@@ -1324,14 +1523,21 @@ class Editor:
             return
         item, _, _, doc, owners = row
         covered = len(doc.covered_by(item))
-        if covered and not messagebox.askokcancel("确认应用", f"还有 {covered} 条批注将随当前修改归档。", parent=self.root):
+        alternatives = len(item.versions)
+        notices = []
+        if alternatives:
+            notices.append(f"应用第 {version_number(item)} 版后，将清理另外 {alternatives} 个版本及其子批注。")
+        if covered:
+            notices.append(f"还有 {covered} 条批注将随当前修改归档。")
+        if notices and not messagebox.askokcancel("确认应用", "\n".join(notices), parent=self.root):
             return
         self.remember()
         flagged_before = {review.id for review in doc.reviews if review.needs_review}
+        owner = owners[-1] if owners else None
+        previous = self.before_child_application(owner, [item])
         _, promoted = doc.apply([item])
-        if owners:
-            owner = owners[-1]
-            owner.revise(self.reviewer, owner.note, doc.text, owner.delete_empty)
+        if owner:
+            owner.revise(self.reviewer, owner.note, doc.text, owner.delete_empty, previous=previous)
         self.active = None
         self.redraw(owners[0].start if owners else item.start, "caret")
         newly_flagged = sum(review.needs_review and review.id not in flagged_before for review in doc.reviews)
@@ -1340,6 +1546,8 @@ class Editor:
             status += f" {newly_flagged} 条受影响批注待复核。"
         if promoted:
             status += f" {promoted} 条子批注已迁到新文字。"
+        if alternatives:
+            status += f" 已清理 {alternatives} 个其他版本及其子批注。"
         self.status.set(status)
 
     def apply_branch(self, review_id=None):
@@ -1403,20 +1611,32 @@ class Editor:
         covered = {item.id for doc, _, ready in plans for review in ready for item in doc.covered_by(review)}
         if covered:
             summary += f"\n另有 {len(covered)} 条范围被完全覆盖的同层批注将归档。"
+        summary += "\n有多个版本的批注在应用后只保留所用版本，其他版本及其子批注会清理。"
         if not messagebox.askokcancel("确认应用批注", summary, parent=self.root):
             return
         self.remember()
         applied = 0
         promoted = 0
+        applied_objects = set()
+        draft_changes = []
         for doc, draft_owner, ready in plans:
             eligible = [item for item in ready if not include_children or item.draft is None or not any(
                 child.needs_review for child, *_ in self.review_rows(item.draft)
             )]
+            if not eligible:
+                continue
+            previous = self.before_child_application(draft_owner, eligible)
             count_applied, count_promoted = doc.apply(eligible)
+            applied_objects.update(id(item) for item in eligible if doc.get(item.id) is None)
             applied += count_applied
             promoted += count_promoted
-            if draft_owner:
-                draft_owner.revise(self.reviewer, draft_owner.note, doc.text, draft_owner.delete_empty)
+            if draft_owner and draft_owner.proposal != doc.text:
+                draft_owner.proposal = doc.text
+                draft_changes.append((draft_owner, previous))
+        for draft_owner, previous in draft_changes:
+            if id(draft_owner) not in applied_objects:
+                draft_owner.revise(self.reviewer, draft_owner.note, draft_owner.proposal, draft_owner.delete_empty,
+                                   previous=previous)
         if not self.locate(self.active):
             self.active = None
         self.redraw(reveal="caret")
@@ -1489,7 +1709,7 @@ class Editor:
             if row:
                 excerpt, item, _ = row
                 suggestion = item.proposal or ("（删除原文）" if item.delete_empty else "（未填写）")
-                detail.insert("1.0", f"{item.author or '未署名'} · {timestamp_label(item.timestamp)} · 第 {len(item.versions) + 1} 版\n\n"
+                detail.insert("1.0", f"{item.author or '未署名'} · {timestamp_label(item.timestamp)} · 第 {version_number(item)} 版\n\n"
                                      f"原文\n{excerpt}\n\n批注\n{item.note}\n\n替换正文为\n{suggestion}")
             detail.configure(state="disabled")
 
@@ -1536,6 +1756,7 @@ class Editor:
         self.path = path
         self.name = name or (path.name if path else "未命名")
         self.active = None
+        self.reanchor_target = None
         self.saved = doc.serialize()
         self.expanded.clear()
         self.hidden_roots.clear()
@@ -1606,8 +1827,10 @@ class Editor:
         self.status.set(f"已保存 {path.name}。")
         return True
 
-    def export(self, as_word=False):
+    def export(self, as_word=False, with_comments=False):
         default = Path(self.name).stem if self.name != "未命名" else "文稿"
+        if with_comments:
+            default += "-含批注"
         filetypes = [WORD_FILE_TYPE] if as_word else FILE_TYPES[1:]
         chosen = filedialog.asksaveasfilename(parent=self.root, title="导出当前正文",
                                               defaultextension=".docx" if as_word else ".txt",
@@ -1619,7 +1842,7 @@ class Editor:
             if as_word:
                 if path.suffix.lower() != ".docx":
                     raise ValueError("Word 导出须使用 .docx 扩展名。")
-                export_docx(path, self.doc.text)
+                export_docx(path, self.doc.text, self.doc.reviews if with_comments else ())
             elif path.suffix.lower() in (".txt", ".md"):
                 write_atomic(path, self.doc.text)
             else:
@@ -1627,7 +1850,7 @@ class Editor:
         except (OSError, ValueError) as exc:
             messagebox.showerror("导出失败", str(exc), parent=self.root)
             return
-        self.status.set(f"已导出正文 {path.name}。")
+        self.status.set(f"已导出{('含批注的 Word 文稿' if with_comments else '正文')} {path.name}。")
 
     def close(self):
         if self.safe_to_leave():
