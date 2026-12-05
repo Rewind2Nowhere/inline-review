@@ -107,6 +107,20 @@ python agent_api.py inspect "文稿.ireview"
 - 通过「批注 → 导入 Agent 建议…」导入后，新建议带有 `Agent ·` 署名。对已有批注的建议存为新版本，原显示版本保留。开启自动使用最新版时，仍按该偏好显示。正文替换仍使用编辑器原有的人工应用操作，导入也可整体撤销。
 - 文稿变化后，原快照对应的建议需重新生成。如果批次中任一选区文本或目标不匹配，整份建议都不导入。现有交换只传递审阅建议。
 
+### 从 Codex 直接读取和提交
+
+在桌面项目目录运行下面的 PowerShell 命令，注册本地 MCP 服务。随后在 Codex 的新会话中使用它。已打开的桌面会话如未显示新服务，可重启 Codex。此接入使用已有的 Python 环境。 [Codex MCP 配置](https://developers.openai.com/codex/mcp)
+
+```powershell
+codex mcp add inline_review -- (Get-Command python).Source (Resolve-Path .\mcp_server.py).Path
+```
+
+1. 先保存 `.ireview`，把项目的绝对路径交给 Codex。它可调用 `read_reviews` 读取已保存的正文、当前批注和文稿状态。练习时可先将「示例」另存一份。
+2. Codex 调用 `submit_suggestions`，传同一项目路径、返回的 `base`、作者和建议数组。待审批次会进入该项目的本机收件箱。
+3. 回到行间批注，从「批注 → MCP 待审建议…」预览并导入批次。导入只生成批注或版本，修改正文仍使用原有的人工应用操作。
+
+若编辑器里已有变化，先保存后请 Codex 重新读取。收件箱按项目路径区分。每次校对可把多条建议放在同一批次，重复提交相同批次会返回同一编号。
+
 ## 性能复测
 
 `python benchmark_edit.py` 会测量 20、180 和 720 条批注时的打开、单字输入、拆段和撤销。段内编辑、拆段、合段和普通文字编辑的撤销优先更新受影响段落。跨过局部更新边界的批注会触发全文重排，以正确更新选区。

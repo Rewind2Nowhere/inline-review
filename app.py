@@ -15,7 +15,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.font import Font, families
 
-from agent_api import inspect_project, prepare_suggestions
+from agent_api import inspect_project, prepare_suggestions, project_token
+from mcp_inbox import INBOX_DIR, pending_batches
 from model import Document, Review, current_revision, load_plain, normalize, valid_string, version_number, versions_of, write_atomic
 from paper_menu import PaperMenu
 from recovery import DRAFT_SUFFIX, Recovery, save_with_backup
@@ -136,6 +137,7 @@ class Body(tk.Text):
         self.runs = []
         self.ellipses = {}
         self.hovered_ellipsis = None
+        self.hover_bbox = None
         self.hover_job = None
         self.hover_popup = None
         self.hover_text = None
@@ -545,10 +547,18 @@ class Body(tk.Text):
         self.dismiss_hover()
         if marker:
             self.hovered_ellipsis = marker
+            self.hover_bbox = self.bbox(self.tag_ranges(marker)[0])
             self.hover_job = self.after(250, self.show_hover, marker, event.x_root, event.y_root)
+
+    def dismiss_moved_hover(self):
+        if self.hovered_ellipsis:
+            ranges = self.tag_ranges(self.hovered_ellipsis)
+            if not ranges or self.bbox(ranges[0]) != self.hover_bbox:
+                self.dismiss_hover()
 
     def dismiss_hover(self, _event=None):
         self.hovered_ellipsis = None
+        self.hover_bbox = None
         if self.hover_job is not None:
             self.after_cancel(self.hover_job)
             self.hover_job = None
@@ -807,7 +817,7 @@ class Editor:
         scrollbar = ttk.Scrollbar(page, orient="vertical", command=self.body.yview)
         def update_scroll(first, last):
             scrollbar.set(first, last)
-            self.body.dismiss_hover()
+            self.body.dismiss_moved_hover()
             self.schedule_gutter()
         self.body.configure(yscrollcommand=update_scroll)
         self.gutter.bind("<Configure>", lambda _event: self.schedule_gutter())
@@ -909,6 +919,7 @@ class Editor:
             ("设置用户名…", self.choose_reviewer, ""),
             ("导出 Agent 审阅快照…", self.export_agent_snapshot, ""),
             ("导入 Agent 建议…", self.import_agent_suggestions, ""),
+            ("MCP 待审建议…", self.open_mcp_inbox, ""),
             ("批注树与归档", self.open_tree, "Ctrl+L"),
             ("确认新选区", self.confirm_reanchor, "Enter"),
             ("下一条待改", self.next_pending, "F7"), ("上一条待改", lambda: self.next_pending(-1), "Shift+F7"),
@@ -2261,10 +2272,110 @@ class Editor:
         except (OSError, ValueError, RecursionError) as exc:
             messagebox.showerror("无法导入 Agent 建议", str(exc), parent=self.root)
             return
+        self.install_agent_suggestions(updated, author, count)
+
+    def install_agent_suggestions(self, updated, author, count):
         self.remember()
         self.doc = updated
         self.redraw()
         self.status.set(f"已导入 {count} 条「{author}」建议。已有批注的新建议可在版本菜单查看。")
+
+    def open_mcp_inbox(self):
+        if not self.path:
+            messagebox.showinfo("MCP 待审建议", "请先将当前文稿保存成 .ireview，再把文件路径交给 Codex。",
+                                parent=self.root)
+            return
+        window = tk.Toplevel(self.root, bg=PAPER)
+        window.title("MCP 待审建议")
+        window.geometry("680x490")
+        window.minsize(490, 340)
+        window.transient(self.root)
+        frame = tk.Frame(window, bg=PAPER, padx=14, pady=12)
+        frame.pack(fill="both", expand=True)
+        tk.Label(frame, text=self.path.name, anchor="w", bg=PAPER, fg=INK).pack(fill="x", pady=(0, 8))
+        table_frame = tk.Frame(frame, bg=PAPER)
+        table_frame.pack(fill="x")
+        table = ttk.Treeview(table_frame, columns=("time", "status"), height=6, selectmode="browse")
+        table.heading("#0", text="作者及建议数")
+        table.heading("time", text="提交时间")
+        table.heading("status", text="状态")
+        table.column("#0", width=230)
+        table.column("time", width=130, stretch=False)
+        table.column("status", width=105, stretch=False)
+        table.pack(side="left", fill="x", expand=True)
+        table_scroll = ttk.Scrollbar(table_frame, command=table.yview)
+        table_scroll.pack(side="right", fill="y")
+        table.configure(yscrollcommand=table_scroll.set)
+        detail_frame = tk.Frame(frame, bg=PAPER)
+        detail_frame.pack(fill="both", expand=True, pady=8)
+        details = tk.Text(detail_frame, height=8, wrap="char", bg=CARD, fg=INK, padx=10, pady=8, state="disabled")
+        details.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(detail_frame, command=details.yview)
+        scroll.pack(side="right", fill="y")
+        details.configure(yscrollcommand=scroll.set)
+        actions = tk.Frame(frame, bg=PAPER)
+        actions.pack(fill="x")
+        self.button(actions, "刷新", lambda: refresh()).pack(side="left")
+        self.button(actions, "关闭", window.destroy).pack(side="right")
+        accept = self.button(actions, "导入选中批次", lambda: accept_batch(), primary=True)
+        accept.pack(side="right", padx=(0, 7))
+        records = {}
+        base = project_token(self.doc)
+
+        def selected():
+            index = table.selection()
+            return (index[0], records[index[0]]) if index else (None, None)
+
+        def preview(_event=None):
+            _, batch = selected()
+            details.configure(state="normal")
+            details.delete("1.0", "end")
+            if batch is None:
+                details.insert("1.0", "当前项目没有待审建议。Codex 提交后可在此刷新。")
+            elif batch.get("base") != base:
+                details.insert("1.0", "文稿已有变化。保存当前项目，再让 Codex 重新读取并提交建议。\n\n")
+            if batch:
+                for index, entry in enumerate(batch["suggestions"], start=1):
+                    if not isinstance(entry, dict):
+                        continue
+                    replacement = "删除原文" if entry.get("delete_empty") else entry.get("proposal", "")
+                    details.insert("end", f"{index}. {entry.get('original', '')}\n"
+                                          f"{entry.get('note', '')}\n{replacement}\n\n")
+            details.configure(state="disabled")
+            accept.configure(state="normal" if batch and batch.get("base") == base else "disabled")
+
+        def refresh():
+            nonlocal base
+            base = project_token(self.doc)
+            records.clear()
+            table.delete(*table.get_children())
+            for timestamp, identifier, batch in pending_batches(INBOX_DIR, self.path, self.doc.mcp_imports):
+                records[identifier] = batch
+                ready = batch["base"] == base
+                table.insert("", "end", iid=identifier, text=f"{batch['author']} · {len(batch['suggestions'])} 条",
+                             values=(timestamp_label(timestamp.isoformat()), "待导入" if ready else "文稿已变化"))
+            if records:
+                table.selection_set(next(iter(records)))
+            preview()
+
+        def accept_batch():
+            identifier, batch = selected()
+            if not batch:
+                return
+            try:
+                updated, author, count = prepare_suggestions(self.doc, batch)
+            except (ValueError, RecursionError) as exc:
+                messagebox.showerror("无法导入 MCP 建议", str(exc), parent=window)
+                return
+            updated.mcp_imports.add(identifier)
+            window.destroy()
+            self.install_agent_suggestions(updated, author, count)
+
+        table.bind("<<TreeviewSelect>>", preview)
+        window.bind("<Escape>", self.shortcut(window.destroy))
+        window.grab_set()
+        refresh()
+        table.focus_set()
 
     def close(self):
         if self.safe_to_leave():

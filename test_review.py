@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import tkinter as tk
@@ -12,6 +13,8 @@ from zipfile import ZipFile
 from agent_api import FORMAT as AGENT_FORMAT, inspect_project, prepare_suggestions
 from app import Editor
 from history_ui import find_versions, open_history, timestamp_label
+from mcp_inbox import pending_batches, queue_suggestions
+from mcp_server import serve
 from model import Document, load_plain, versions_of
 from paper_menu import DISABLED, HOVER, PAPER, PaperMenu
 from recovery import Recovery, backup_path
@@ -19,6 +22,41 @@ from word_io import WORD, export_docx, load_docx
 
 
 class ModelTests(unittest.TestCase):
+    def test_mcp_stdio_reads_and_stages_suggestions_without_writing_the_project(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "测试文稿.ireview"
+            doc = Document("请改好😀这一句。")
+            item = doc.add(1, 4)
+            item.revise("编辑", "请看用词", "核对", False)
+            doc.save(path)
+            original = path.read_bytes()
+            params = {"path": str(path), "base": inspect_project(doc)["base"], "author": "Codex",
+                      "suggestions": [{"start": 1, "end": 4, "original": "改好😀", "proposal": "修订"}]}
+            messages = [
+                {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+                {"method": "notifications/initialized"},
+                {"id": 2, "method": "tools/list"},
+                {"id": 3, "method": "tools/call", "params": {"name": "read_reviews", "arguments": {"path": str(path)}}},
+                {"id": 4, "method": "tools/call", "params": {"name": "submit_suggestions", "arguments": params}},
+                {"id": 5, "method": "tools/call", "params": {"name": "submit_suggestions", "arguments": params}},
+                {"id": 6, "method": "tools/call", "params": {"name": "submit_suggestions",
+                                                           "arguments": {**params, "base": "stale"}}},
+            ]
+            data = "\n".join(json.dumps({"jsonrpc": "2.0", **request}) for request in messages)
+            output = BytesIO()
+            serve(BytesIO(data.encode("utf-8")), output, inbox=root / "Inbox")
+            responses = {msg["id"]: msg["result"] for msg in map(json.loads, output.getvalue().splitlines())}
+            self.assertEqual(responses[1]["protocolVersion"], "2025-11-25")
+            self.assertEqual([tool["name"] for tool in responses[2]["tools"]], ["read_reviews", "submit_suggestions"])
+            self.assertEqual(json.loads(responses[3]["content"][0]["text"])["reviews"][0]["note"], "请看用词")
+            first = json.loads(responses[4]["content"][0]["text"])
+            self.assertEqual(first["status"], "pending")
+            self.assertEqual(first, json.loads(responses[5]["content"][0]["text"]))
+            self.assertTrue(responses[6]["isError"])
+            self.assertEqual(len(pending_batches(root / "Inbox", path, set())), 1)
+            self.assertEqual(path.read_bytes(), original)
+
     def test_agent_batch_rejects_stale_or_inexact_targets_without_partial_changes(self):
         doc = Document("夹着😀的文稿。")
         view = inspect_project(doc)
@@ -1345,6 +1383,43 @@ class EditorTests(unittest.TestCase):
             self.assertEqual(len(versions_of(item)), 4)
             app.undo_edit()
             self.assertEqual(app.doc.serialize(), before)
+
+    def test_example_mcp_inbox_import_requires_manual_application_and_persists_receipt(self):
+        app = self.editor
+        app.open_sample()
+        self.assertIn("试用本地 MCP", app.doc.text)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            project = root / "示例练习.ireview"
+            app.doc.save(project)
+            app.set_document(Document.load(project), project)
+            original = project.read_bytes()
+            text = app.doc.text
+            quote = "一、操作说明"
+            start = text.index(quote)
+            result = queue_suggestions(root / "Inbox", project, inspect_project(app.doc)["base"], "Codex",
+                                       [{"original": quote, "start": start, "end": start + len(quote),
+                                         "note": "标题可以再短一点。", "proposal": "一、使用指南"}])
+            with patch("app.INBOX_DIR", root / "Inbox"):
+                app.reviews_menu.invoke("MCP 待审建议…")
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            table = next(w for container in frame.winfo_children() for w in container.winfo_children()
+                         if isinstance(w, ttk.Treeview))
+            self.assertEqual(table.selection(), (result["batch_id"],))
+            accept = next(w for container in frame.winfo_children() for w in container.winfo_children()
+                          if isinstance(w, tk.Button) and w.cget("text") == "导入选中批次")
+            accept.invoke()
+            self.assertEqual(app.doc.text, text)
+            self.assertEqual(project.read_bytes(), original)
+            item = next(item for item in app.doc.reviews if item.author == "Agent · Codex")
+            self.assertEqual(item.proposal, "一、使用指南")
+            self.assertTrue(app.save())
+            reloaded = Document.load(project)
+            self.assertEqual(reloaded.mcp_imports, {result["batch_id"]})
+            self.assertEqual(pending_batches(root / "Inbox", project, reloaded.mcp_imports), [])
+            app.apply_current(item.id)
+            self.assertEqual(app.doc.text[start:start + len(item.proposal)], item.proposal)
 
     def test_example_versions_preview_and_save_in_edit_dialog(self):
         app = self.editor

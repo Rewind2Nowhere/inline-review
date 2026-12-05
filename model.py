@@ -149,6 +149,7 @@ class Document:
     text: str = ""
     reviews: list[Review] = field(default_factory=list)
     archive: list[ArchivedReview] = field(default_factory=list)
+    mcp_imports: set[str] = field(default_factory=set)
 
     def get(self, review_id):
         return next((review for review in self.reviews if review.id == review_id), None)
@@ -357,6 +358,7 @@ class Document:
             "format": FORMAT, "version": VERSION, "text": self.text,
             "reviews": [{**record(review), "parent_id": parent} for review, parent, _ in self.tree()],
             "archive": [record(review) for review in self.archive],
+            **({"mcp_imports": sorted(self.mcp_imports)} if self.mcp_imports else {}),
         }
 
     @classmethod
@@ -372,7 +374,11 @@ class Document:
         if (not valid_string(text) or "\r" in text
                 or not isinstance(records, list) or not isinstance(history, list)):
             raise ValueError("项目缺少有效的正文或批注数据。")
-        doc = cls(text)
+        imported = data.get("mcp_imports", [])
+        if not isinstance(imported, list) or any(
+                not valid_string(key) or len(key) != 64 or set(key) - set("0123456789abcdef") for key in imported):
+            raise ValueError("项目中的 MCP 建议记录无效。")
+        doc = cls(text, mcp_imports=set(imported))
         ids = set()
         parents = {}
         for row in records + history:
