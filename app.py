@@ -3,8 +3,9 @@
 from copy import deepcopy
 from collections import Counter, defaultdict
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -16,6 +17,7 @@ from tkinter.font import Font, families
 
 from model import Document, Review, current_revision, load_plain, normalize, valid_string, version_number, versions_of, write_atomic
 from paper_menu import PaperMenu
+from recovery import DRAFT_SUFFIX, Recovery, save_with_backup
 from word_io import export_docx, load_docx
 from history_ui import open_history, timestamp_label
 
@@ -26,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 FONT_SETTINGS = HERE / "字体设置.json"
 AUTHOR_SETTINGS = HERE / "用户设置.json"
 VERSION_SETTINGS = HERE / "版本设置.json"
+RECOVERY_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "InlineReview" / "Recovery"
 FONT = "Microsoft YaHei UI"
 SERIF = "SimSun"
 LATIN = re.compile(r"[\x20-\x7e\u00a0-\u024f\u1e00-\u1eff][\x20-\x7e\u00a0-\u024f\u0300-\u036f\u1e00-\u1eff]*")
@@ -628,7 +631,7 @@ class Body(tk.Text):
         menu.add_command(label="新增批注", command=self.app.add_review)
         self.add_target_action(menu, "打开此处批注", target, lambda item: self.app.activate(item, focus_note=True))
         self.add_target_action(menu, "查看此处版本", target, lambda item: open_history(self.app, item))
-        self.add_target_action(menu, "使用当前版本", target, self.app.switch_review_version)
+        self.add_target_action(menu, "沿用显示版本", target, self.app.switch_review_version)
         self.add_target_action(menu, "使用最新版本", target, self.app.use_latest_version)
         menu.add_command(label="全局使用最新版本", command=self.app.use_latest_globally,
                          state="normal" if self.app.doc.reviews else "disabled")
@@ -702,6 +705,10 @@ class Editor:
         self.active = None
         self.reanchor_target = None
         self.saved = self.doc.serialize()
+        self.recovery = Recovery(RECOVERY_DIR)
+        self.recovery_job = None
+        self.recovered_from = None
+        self.recovery_saved = None
         self.undo = []
         self.redo = []
         self.last_edit = (None, 0)
@@ -713,12 +720,14 @@ class Editor:
         self.paragraph_starts = []
         self.file_caption = tk.StringVar()
         self.count_caption = tk.StringVar()
+        self.caret_caption = tk.StringVar()
         self.status = tk.StringVar(value="选中正文后按 Ctrl+M 添加批注。")
         root.geometry("1100x790")
         root.minsize(690, 480)
         root.configure(bg=CANVAS)
         root.option_add("*Font", (FONT, 10))
         root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Destroy>", self.cancel_recovery_timer, add=True)
 
         bar = tk.Frame(root, bg="#6b4935", padx=28, pady=12)
         bar.pack(fill="x")
@@ -742,6 +751,7 @@ class Editor:
         footer = tk.Frame(root, bg=CANVAS, padx=28)
         footer.pack(side="bottom", fill="x", pady=(0, 8))
         tk.Label(footer, textvariable=self.count_caption, bg=CANVAS, fg=MUTED).pack(side="right")
+        tk.Label(footer, textvariable=self.caret_caption, bg=CANVAS, fg=ACCENT).pack(side="right", padx=8)
         tk.Label(footer, textvariable=self.status, bg=CANVAS, fg=INK, anchor="w").pack(side="left")
 
         workspace = tk.Frame(root, bg="#dfcba6", padx=1, pady=2)
@@ -836,6 +846,8 @@ class Editor:
         for label, command, shortcut in (
             ("新建", self.new, "Ctrl+N"), ("打开项目或文本…", self.open_dialog, "Ctrl+O"),
             ("保存项目", self.save, "Ctrl+S"), ("项目另存为…", lambda: self.save(True), "Ctrl+Shift+S"),
+            ("恢复草稿…", self.open_recovery, ""), ("打开保存备份…", self.open_backup, ""),
+            ("打开应用前快照…", self.open_preapply, ""),
             ("导出正文为 TXT / Markdown…", self.export, ""),
             ("导出正文为 Word (.docx)…", lambda: self.export(as_word=True), ""),
             ("导出 Word（含批注）…", lambda: self.export(as_word=True, with_comments=True), ""),
@@ -1024,8 +1036,11 @@ class Editor:
     def refresh(self):
         self.schedule_gutter()
         self.update_caret_actions()
-        dirty = self.doc.serialize() != self.saved
-        self.file_caption.set(f"{self.name}   {'● 未保存' if dirty else ''}")
+        snapshot = self.doc.serialize()
+        dirty = snapshot != self.saved
+        self.schedule_recovery(snapshot if dirty else None)
+        mode = "  · 自动使用最新版" if self.auto_latest.get() else ""
+        self.file_caption.set(f"{self.name}{mode}{'   ● 未保存' if dirty else ''}")
         self.root.title(f"{'* ' if dirty else ''}{self.name} · {TITLE}")
         items = list(self.review_rows())
         if self.reanchor_target and not any(item.id == self.reanchor_target and item.needs_review for item, *_ in items):
@@ -1045,6 +1060,7 @@ class Editor:
     def update_caret_actions(self):
         item_id = self.body.caret_review_id()
         row = self.locate(item_id) if item_id else None
+        self.caret_caption.set(f"当前第 {version_number(row[0])} 版" if row else "")
         self.caret_apply.configure(state="normal" if row and (row[0].ready or row[0].needs_review) else "disabled")
         self.caret_delete.configure(state="normal" if row else "disabled")
         if hasattr(self, "reviews_menu"):
@@ -1070,10 +1086,58 @@ class Editor:
         if not source:
             return
         target.append((deepcopy(self.doc), self.active, self.body.source("insert")))
+        previous, active_before = self.doc, self.active
         self.doc, self.active, caret = source.pop()
         self.last_edit = (None, 0)
-        self.redraw(caret, "caret")
+        if self.auto_latest.get():
+            self.select_latest_globally()
+        if not self.restore_text_projection(previous, active_before, caret):
+            self.redraw(caret, "caret")
         self.body.focus_set()
+
+    def projection_range(self, start, end, text):
+        left = text.rfind("\n", 0, start) + 1
+        newline = text.find("\n", end)
+        return left, len(text) if newline < 0 else newline
+
+    @staticmethod
+    def crosses_projection(doc, left, right):
+        return any(item.start <= right and left < item.end and (item.start < left or item.end > right)
+                   for item in doc.reviews)
+
+    def restore_text_projection(self, previous, active_before, caret):
+        old, new = previous.text, self.doc.text
+        if old == new or self.active != active_before or self.body.layout_width != self.body.winfo_width():
+            return False
+        start = 0
+        limit = min(len(old), len(new))
+        while start < limit and old[start] == new[start]:
+            start += 1
+        tail = 0
+        while tail < limit - start and old[-1 - tail] == new[-1 - tail]:
+            tail += 1
+        left, old_right = self.projection_range(start, len(old) - tail, old)
+        _, right = self.projection_range(start, len(new) - tail, new)
+        if self.crosses_projection(previous, left, old_right) or self.crosses_projection(self.doc, left, right):
+            return False
+
+        def outside(doc, end):
+            for item in doc.reviews:
+                if item.end <= left:
+                    yield item
+                elif item.start > end:
+                    yield replace(item, start=item.start - end, end=item.end - end)
+
+        if list(outside(previous, old_right)) != list(outside(self.doc, right)):
+            return False
+        self.body.replace_paragraph_projection(left, old_right, right, caret)
+        current = {item.id: item for item, *_ in self.review_rows()}
+        self.body.runs = [(current[item.id], start, end, mark, tag)
+                          for item, start, end, mark, tag in self.body.runs]
+        self.body.ellipses = {tag: (kind, current[item.id])
+                               for tag, (kind, item) in self.body.ellipses.items()}
+        self.refresh()
+        return True
 
     def undo_edit(self):
         if self.undo:
@@ -1105,13 +1169,9 @@ class Editor:
         start, end = spans[0]
         paragraph = None
         old_text = self.doc.text
-        if (len(spans) == 1 and "\n" not in content and "\n" not in old_text[start:end]
-                and self.body.layout_width == self.body.winfo_width()):
-            left = old_text.rfind("\n", 0, start) + 1
-            newline = old_text.find("\n", end)
-            right = len(old_text) if newline < 0 else newline
-            if not any(item.start < right + 1 and left < item.end and (item.start < left or item.end > right)
-                       for item in self.doc.reviews):
+        if len(spans) == 1 and self.body.layout_width == self.body.winfo_width():
+            left, right = self.projection_range(start, end, old_text)
+            if not self.crosses_projection(self.doc, left, right):
                 paragraph = (left, right, right + len(content) - (end - start))
         group = ("body", "insert" if start == end else "delete") if kind == "body" else None
         self.remember(group)
@@ -1347,7 +1407,7 @@ class Editor:
             version_actions.pack(fill="x", pady=(5, 0))
             version_style = dict(bg=PAPER, fg=INK, activebackground="#ead0a5", activeforeground=INK,
                                  disabledforeground=MUTED, relief="flat", padx=9, pady=3)
-            use_current = tk.Button(version_actions, text="使用当前版本",
+            use_current = tk.Button(version_actions, text="使用所选版本",
                                     command=lambda: use_in_dialog(selected_number),
                                     state="disabled" if self.auto_latest.get() and selected_number != len(revisions)
                                     else "normal", **version_style)
@@ -1640,6 +1700,7 @@ class Editor:
             return
         if enabled:
             self.use_latest_globally()
+        self.refresh()
         self.status.set("已开启全局自动使用最新版本。" if enabled else "已关闭全局自动使用最新版本。")
 
     def before_child_application(self, owner, children):
@@ -1672,7 +1733,10 @@ class Editor:
             notices.append(f"应用第 {version_number(item)} 版后，将清理另外 {alternatives} 个版本及其子批注。")
         if covered:
             notices.append(f"还有 {covered} 条批注将随当前修改归档。")
-        if notices and not messagebox.askokcancel("确认应用", "\n".join(notices), parent=self.root):
+        if notices and not messagebox.askokcancel(
+                "确认应用", f"将使用第 {version_number(item)} 版。\n" + "\n".join(notices), parent=self.root):
+            return
+        if alternatives and not self.keep_preapply():
             return
         self.remember()
         flagged_before = {review.id for review in doc.reviews if review.needs_review}
@@ -1757,6 +1821,8 @@ class Editor:
         summary += "\n有多个版本的批注在应用后只保留所用版本，其他版本及其子批注会清理。"
         if not messagebox.askokcancel("确认应用批注", summary, parent=self.root):
             return
+        if any(item.versions for _, _, items in plans for item in items) and not self.keep_preapply():
+            return
         self.remember()
         applied = 0
         promoted = 0
@@ -1831,7 +1897,9 @@ class Editor:
             tree.insert("", "end", iid="archive", text="归档", values=(f"{len(history)} 条",), open=False)
         history_ids = {item.id for item, _ in history}
         for item, _ in history:
-            tree.insert("archive", "end", iid=item.id, text=self.tree_excerpt(item.excerpt), values=(REASONS[item.reason],))
+            label = "Word 批注缺少正文选区" if item.word_unanchored else REASONS[item.reason]
+            excerpt = item.note if item.word_unanchored else item.excerpt
+            tree.insert("archive", "end", iid=item.id, text=self.tree_excerpt(excerpt), values=(label,))
             previews[item.id] = (item.excerpt, item, False)
         for item, owner in history:
             parent = item.parent_id if item.parent_id in history_ids else owner
@@ -1894,13 +1962,118 @@ class Editor:
         choice = messagebox.askyesnocancel("保存项目", "当前项目有未保存的修改。是否保存？", parent=self.root)
         return choice is False or (choice is True and self.save())
 
-    def set_document(self, doc, path=None, name=None):
+    def schedule_recovery(self, snapshot):
+        if snapshot is None:
+            if self.recovery_saved is not None or self.recovery_job is not None:
+                self.clear_recovery()
+        elif self.recovery_job is None and snapshot != self.recovery_saved:
+            self.recovery_job = self.root.after(3000, self.flush_recovery)
+
+    def flush_recovery(self):
+        self.recovery_job = None
+        snapshot = self.doc.serialize()
+        if snapshot == self.saved or snapshot == self.recovery_saved:
+            return
+        try:
+            self.recovery.write(self.name, snapshot)
+            self.recovery_saved = snapshot
+            if self.recovered_from:
+                self.recovery.retire(*self.recovered_from)
+                self.recovered_from = None
+        except OSError as exc:
+            self.status.set(f"自动恢复草稿写入失败，请手动保存。{exc}")
+
+    def cancel_recovery_timer(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        if self.recovery_job is not None:
+            self.root.after_cancel(self.recovery_job)
+            self.recovery_job = None
+
+    def clear_recovery(self):
+        self.cancel_recovery_timer()
+        try:
+            self.recovery.clear()
+            if self.recovered_from:
+                self.recovery.retire(*self.recovered_from)
+                self.recovered_from = None
+        except OSError as exc:
+            self.status.set(f"未能清除本机恢复草稿。{exc}")
+        self.recovery_saved = None
+
+    def open_recovery(self, startup=False):
+        drafts = self.recovery.drafts()
+        if not drafts:
+            if not startup:
+                self.status.set("没有可恢复的草稿。")
+            return
+        if startup and not messagebox.askyesno("恢复未保存的草稿", "找到自动保存的草稿。现在打开一份吗？",
+                                              parent=self.root):
+            return
+        if startup and len(drafts) == 1:
+            path = drafts[0]
+        else:
+            chosen = filedialog.askopenfilename(parent=self.root, title="恢复草稿", initialdir=self.recovery.folder,
+                                                filetypes=[("行间批注恢复草稿", "*" + DRAFT_SUFFIX)])
+            if not chosen:
+                return
+            path = Path(chosen)
+        if path == self.recovery.path or (self.recovered_from and path == self.recovered_from[0]):
+            self.status.set("这份恢复草稿已经在当前窗口中打开。")
+            return
+        try:
+            doc, name, fingerprint = Recovery.load(path)
+        except (OSError, ValueError, RecursionError) as exc:
+            messagebox.showerror("恢复失败", str(exc), parent=self.root)
+        else:
+            if self.safe_to_leave():
+                owned_draft = (path, fingerprint) if path in drafts else None
+                self.set_document(doc, name=name, recovered=True, recovered_from=owned_draft)
+                self.status.set("已打开恢复草稿。用「保存项目」另存一份。")
+
+    def keep_preapply(self):
+        try:
+            self.recovery.before_apply(self.name, self.path, self.doc)
+        except OSError as exc:
+            messagebox.showerror("无法创建应用前快照", f"批注仍保留。{exc}", parent=self.root)
+            return False
+        return True
+
+    def open_backup(self):
+        self.open_project_copy("打开保存备份", self.path.parent if self.path else None, "*.ireview.bak")
+
+    def open_preapply(self):
+        if self.recovery.checkpoints.is_dir():
+            self.open_project_copy("打开应用前快照", self.recovery.checkpoints, "*.ireview")
+        else:
+            self.status.set("本机还没有应用前快照。")
+
+    def open_project_copy(self, title, directory, pattern):
+        chosen = filedialog.askopenfilename(parent=self.root, title=title, initialdir=directory,
+                                            filetypes=[("行间批注项目副本", pattern)])
+        if not chosen:
+            return
+        path = Path(chosen)
+        try:
+            doc = Document.load(path)
+        except (OSError, ValueError, RecursionError) as exc:
+            messagebox.showerror("打开副本失败", str(exc), parent=self.root)
+        else:
+            if self.safe_to_leave():
+                name = path.with_suffix("").name if path.suffix == ".bak" else path.name
+                self.set_document(doc, name=name, recovered=True)
+                self.status.set("已打开项目副本。用「保存项目」另存一份。")
+
+    def set_document(self, doc, path=None, name=None, *, recovered=False, recovered_from=None):
+        self.clear_recovery()
+        self.recovery = Recovery(RECOVERY_DIR)
+        self.recovered_from = recovered_from
         self.doc = doc
         self.path = path
         self.name = name or (path.name if path else "未命名")
         self.active = None
         self.reanchor_target = None
-        self.saved = doc.serialize()
+        self.saved = None if recovered else doc.serialize()
         self.expanded.clear()
         self.hidden_roots.clear()
         self.visible_legacy.clear()
@@ -1940,8 +2113,10 @@ class Editor:
                 self.set_document(doc, name=path.name)
                 self.status.set(f"已按 {encoding} 导入。保存项目可保留批注层级。")
             elif path.suffix.lower() == ".docx":
-                self.set_document(load_docx(path), name=path.name)
-                self.status.set("已导入 Word 正文。保存为 .ireview 可保留在这里添加的批注。")
+                doc = load_docx(path)
+                self.set_document(doc, name=path.name)
+                archived = f" {len(doc.archive)} 条无选区的批注可在归档查看。" if doc.archive else ""
+                self.status.set(f"已导入 Word 正文和 {len(doc.reviews)} 条一级批注。{archived}")
             else:
                 raise ValueError("请选择 .ireview、.txt、.md 或 .docx 文件。")
         except (OSError, ValueError, UnicodeError) as exc:
@@ -1959,14 +2134,16 @@ class Editor:
         if path.suffix.lower() != PROJECT:
             messagebox.showerror("保存失败", "项目文件须使用 .ireview 扩展名。", parent=self.root)
             return False
+        snapshot = self.doc.serialize()
         try:
-            self.doc.save(path)
+            save_with_backup(path, snapshot)
         except OSError as exc:
             messagebox.showerror("保存失败", str(exc), parent=self.root)
             return False
         self.path = path
         self.name = path.name
-        self.saved = self.doc.serialize()
+        self.saved = snapshot
+        self.clear_recovery()
         self.last_edit = (None, 0)
         self.refresh()
         self.status.set(f"已保存 {path.name}。")
@@ -1999,6 +2176,7 @@ class Editor:
 
     def close(self):
         if self.safe_to_leave():
+            self.clear_recovery()
             self.root.destroy()
 
 
@@ -2007,6 +2185,8 @@ def main():
     editor = Editor(root)
     if len(sys.argv) > 1:
         root.after_idle(lambda: editor.load_path(Path(sys.argv[1])))
+    else:
+        root.after_idle(lambda: editor.open_recovery(startup=True))
     root.mainloop()
 
 

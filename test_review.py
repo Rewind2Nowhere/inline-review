@@ -12,6 +12,7 @@ from app import Editor
 from history_ui import find_versions, open_history, timestamp_label
 from model import Document, load_plain, versions_of
 from paper_menu import DISABLED, HOVER, PAPER, PaperMenu
+from recovery import Recovery, backup_path
 from word_io import WORD, export_docx, load_docx
 
 
@@ -101,7 +102,12 @@ class ModelTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory, "带批注.docx")
             export_docx(path, doc.text, doc.reviews)
-            self.assertEqual(load_docx(path).text, doc.text)
+            imported = load_docx(path)
+            self.assertEqual(imported.text, doc.text)
+            self.assertEqual([(item.start, item.end) for item in imported.reviews], [(1, 7), (4, 9)])
+            self.assertEqual((imported.reviews[0].note, imported.reviews[0].proposal), ("核对原句", "拟议文本"))
+            self.assertEqual(imported.reviews[0].draft.reviews[0].note, "子批注内容")
+            self.assertTrue(imported.reviews[1].needs_review)
             with ZipFile(path) as package:
                 self.assertIn(b'/comments', package.read('word/_rels/document.xml.rels'))
                 self.assertIn(b'.comments+xml', package.read('[Content_Types].xml'))
@@ -126,6 +132,109 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(comments[0].get(prefix + 'date'), '2026-12-04T06:30:00Z')
             self.assertIn('子批注内容', ''.join(comments[0].itertext()))
             self.assertIn('待复核', ''.join(comments[1].itertext()))
+
+    def test_word_ordinary_comments_are_flat_even_at_the_same_anchor(self):
+        root_relationships = '''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="main" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+                        Target="/parts/paper.xml"/>
+        </Relationships>'''
+        word_relationships = '''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="comments" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+                        Target="review/notes.xml"/>
+          <Relationship Id="replies" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+                        Target="review/threads.xml"/>
+        </Relationships>'''
+        body = f'''<w:document xmlns:w="{WORD}"><w:body>
+          <w:p><w:r><w:t>起始</w:t></w:r><w:commentRangeStart w:id="3"/>
+          <w:commentRangeStart w:id="4"/><w:r><w:t>链接😀</w:t></w:r></w:p>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>乙</w:t></w:r><w:commentRangeEnd w:id="3"/>
+          <w:commentRangeEnd w:id="4"/><w:r><w:commentReference w:id="5"/></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:body></w:document>'''
+        comments = f'''<w:comments xmlns:w="{WORD}" xmlns:p="http://schemas.microsoft.com/office/word/2010/wordml">
+          <w:comment w:id="3" w:author="甲"><w:p p:paraId="00000011"><w:r><w:t>批注：普通措辞</w:t></w:r></w:p>
+          <w:p><w:r><w:t>修改建议：只是正文第二段</w:t></w:r></w:p></w:comment>
+          <w:comment w:id="4" w:author="乙" w:date="2026-12-06T01:00:00Z"><w:p><w:r><w:t>同一区域</w:t></w:r></w:p></w:comment>
+          <w:comment w:id="5"><w:p><w:r><w:t>点批注</w:t></w:r></w:p></w:comment>
+          <w:comment w:id="6"><w:p><w:r><w:t>无锚点</w:t></w:r></w:p></w:comment>
+          <w:comment w:id="7" w:author="丙"><w:p p:paraId="00000022"><w:r><w:t>回复也单独保留</w:t></w:r></w:p></w:comment>
+        </w:comments>'''
+        threads = '''<t:commentsEx xmlns:t="http://schemas.microsoft.com/office/word/2012/wordml">
+          <t:commentEx t:paraId="00000022" t:paraIdParent="00000011"/>
+        </t:commentsEx>'''
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "普通批注.docx")
+            with ZipFile(path, "w") as package:
+                for entry, value in {"_rels/.rels": root_relationships, "parts/paper.xml": body,
+                                     "parts/_rels/paper.xml.rels": word_relationships,
+                                     "parts/review/notes.xml": comments, "parts/review/threads.xml": threads}.items():
+                    package.writestr(entry, value)
+            doc = load_docx(path)
+            self.assertEqual(doc.text, "起始链接😀\n甲\t乙")
+            first, second, point, reply = doc.reviews
+            self.assertEqual((first.start, first.end), (2, len(doc.text)))
+            self.assertEqual((second.start, second.end), (first.start, first.end))
+            self.assertEqual((reply.start, reply.end), (first.start, first.end))
+            self.assertEqual(first.note, "批注：普通措辞\n修改建议：只是正文第二段")
+            self.assertEqual((second.author, second.timestamp), ("乙", "2026-12-06T01:00:00Z"))
+            self.assertTrue(point.needs_review)
+            self.assertTrue(all(not (item.proposal or item.draft) for item in doc.reviews))
+            self.assertEqual(doc.archive[0].note, "无锚点")
+            self.assertTrue(doc.archive[0].word_unanchored)
+            self.assertEqual(Document.deserialize(doc.serialize()).serialize(), doc.serialize())
+
+    def test_word_reimport_ignores_stale_metadata_after_word_edit(self):
+        doc = Document("原文")
+        item = doc.add(0, 2)
+        item.revise("甲", "保密旧版", "", False)
+        item.revise("乙", "可见意见", "修订稿", False)
+        item.draft = Document(item.proposal)
+        item.draft.add(0, 2).note = "嵌套意见"
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "原始.docx")
+            edited = Path(directory, "已修改.docx")
+            export_docx(path, doc.text, doc.reviews)
+            self.assertEqual(load_docx(path).reviews[0].versions, [])
+            with ZipFile(path) as original, ZipFile(edited, "w") as updated:
+                for name in original.namelist():
+                    data = original.read(name)
+                    if name == "word/comments.xml":
+                        data = data.replace("可见意见".encode(), "作者在 Word 已改写".encode())
+                    updated.writestr(name, data)
+            imported = load_docx(edited).reviews[0]
+            self.assertIn("作者在 Word 已改写", imported.note)
+            self.assertNotIn("InlineReview/v1", imported.note)
+            self.assertEqual((imported.proposal, imported.draft), ("", None))
+
+    def test_word_old_export_rebuilds_only_unambiguous_child_ranges(self):
+        doc = Document("编辑原稿")
+        first = doc.add(0, 2)
+        first.note, first.proposal = "父级", "前缀新词"
+        first.draft = Document(first.proposal)
+        first.draft.add(2, 4).note = "子级"
+        second = doc.add(2, 4)
+        second.note, second.proposal = "歧义", "新词新词"
+        second.draft = Document(second.proposal)
+        second.draft.add(0, 2).note = "无法判断具体位置"
+        prefix = f"{{{WORD}}}"
+        with TemporaryDirectory() as directory:
+            current = Path(directory, "当前.docx")
+            legacy = Path(directory, "旧版.docx")
+            export_docx(current, doc.text, doc.reviews)
+            with ZipFile(current) as original, ZipFile(legacy, "w") as updated:
+                for name in original.namelist():
+                    data = original.read(name)
+                    if name == "word/comments.xml":
+                        comments = ET.fromstring(data)
+                        for comment in comments:
+                            comment.remove(comment.findall(prefix + "p")[-1])
+                        data = ET.tostring(comments)
+                    updated.writestr(name, data)
+            confirmed, ambiguous = load_docx(legacy).reviews
+            self.assertEqual(confirmed.draft.reviews[0].start, 2)
+            self.assertEqual(confirmed.draft.reviews[0].note, "子级")
+            self.assertIsNone(ambiguous.draft)
+            self.assertIn("无法判断具体位置", ambiguous.note)
 
     def test_legacy_tree_and_overlapping_siblings(self):
         doc = Document("0123456789abcdef")
@@ -230,6 +339,9 @@ class EditorTests(unittest.TestCase):
         settings = patch("app.VERSION_SETTINGS", Path(prefs.name, "版本设置.json"))
         self.version_settings = settings.start()
         self.addCleanup(settings.stop)
+        drafts = patch("app.RECOVERY_DIR", Path(prefs.name, "Recovery"))
+        self.recovery_dir = drafts.start()
+        self.addCleanup(drafts.stop)
         self.editor = Editor(self.root)
         self.body = self.editor.body
         self.root.geometry("700x560")
@@ -958,6 +1070,67 @@ class EditorTests(unittest.TestCase):
             with ZipFile(destination) as package:
                 self.assertNotIn("word/comments.xml", package.namelist())
 
+    def test_updated_example_round_trips_word_and_explains_recovery(self):
+        app = self.editor
+        app.open_sample()
+        self.assertIn("打开应用前快照…", app.doc.text)
+        self.assertIn("使用所选版本", app.doc.text)
+        self.assertIn("练习导入 Word 批注", app.doc.text)
+        source = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "多人版本实例")
+        with TemporaryDirectory() as folder:
+            path = Path(folder, "示例往返.docx")
+            with patch("app.filedialog.asksaveasfilename", return_value=str(path)):
+                app.toolbar_menus["文件"].invoke("导出 Word（含批注）…")
+            with patch("app.filedialog.askopenfilename", return_value=str(path)):
+                app.toolbar_menus["文件"].invoke("打开项目或文本…")
+        imported = next(item for item in app.doc.reviews if app.doc.text[item.start:item.end] == "多人版本实例")
+        self.assertEqual((imported.note, imported.proposal, imported.author), (source.note, source.proposal, source.author))
+        self.assertEqual(imported.draft.serialize(), source.draft.serialize())
+        self.assertFalse(imported.versions)
+
+    def test_recovery_and_previous_save_backup_keep_versions(self):
+        app = self.editor
+        original = Document("原稿")
+        item = original.add(0, 2)
+        item.revise("甲", "保留旧稿", "第一稿", False)
+        item.revise("乙", "再拟一版", "第二稿", False)
+        path = self.recovery_dir.parent / "稿件.ireview"
+        original.save(path)
+        saved_before = path.read_bytes()
+        app.set_document(original, path)
+        self.body.insert("end-1c", "尚未保存")
+        self.assertIsNotNone(app.recovery_job)
+        app.cancel_recovery_timer()
+        app.flush_recovery()
+        draft = app.recovery.path
+        self.assertEqual(Recovery.load(draft)[0].serialize(), app.doc.serialize())
+        self.assertEqual(path.read_bytes(), saved_before)
+        self.assertTrue(app.save())
+        self.assertEqual(backup_path(path).read_bytes(), saved_before)
+        self.assertFalse(draft.exists())
+        self.assertTrue(app.save())
+        self.assertEqual(backup_path(path).read_bytes(), saved_before)
+        with patch("app.filedialog.askopenfilename", return_value=str(backup_path(path))):
+            app.open_backup()
+        self.assertIsNone(app.path)
+        self.assertEqual(app.doc.text, "原稿")
+
+        crashed = Recovery(self.recovery_dir)
+        original.text += "来自另一次会话"
+        crashed.write(path.name, original.serialize())
+        with patch("app.filedialog.askopenfilename", return_value=str(crashed.path)), \
+                patch("app.messagebox.askyesnocancel", return_value=False):
+            app.open_recovery()
+        self.assertIsNone(app.path)
+        self.assertEqual(versions_of(app.doc.reviews[0]), versions_of(item))
+        self.assertTrue(app.doc.text.endswith("来自另一次会话"))
+        app.cancel_recovery_timer()
+        app.flush_recovery()
+        self.assertNotIn(crashed.path, app.recovery.drafts())
+        original.text += "另一窗口后来又修改"
+        crashed.write(path.name, original.serialize())
+        self.assertIn(crashed.path, app.recovery.drafts())
+
     def test_local_edit_preserves_other_paragraphs_and_matches_full_projection(self):
         app, body = self.editor, self.body
         paragraph = "甲乙丙丁 Emoji😀 戊己庚辛。" * 10
@@ -980,6 +1153,33 @@ class EditorTests(unittest.TestCase):
         app.redraw()
         self.assertEqual(body.get("1.0", "end-1c"), rendered)
         self.assertEqual(tuple(map(str, body.tag_ranges("review"))), underlines)
+
+    def test_split_merge_and_undo_keep_unaffected_projection(self):
+        app, body = self.editor, self.body
+        doc = Document("首段需要拆分。\n第二段。\n第三段。")
+        for excerpt in ("需要", "第二", "第三"):
+            start = doc.text.index(excerpt)
+            review = doc.add(start, start + len(excerpt))
+            review.note, review.proposal = "可见意见", "建议文字"
+        app.set_document(doc)
+        self.root.update()
+        last = body.slots[-1][1]
+        body.insert(body.display(2), "\n")
+        self.assertIn(last, body.mark_names())
+        self.assertEqual(app.doc.text, "首段\n需要拆分。\n第二段。\n第三段。")
+        split = body.get("1.0", "end-1c")
+        app.undo_edit()
+        self.assertIn(last, body.mark_names())
+        self.assertEqual(app.doc.text, "首段需要拆分。\n第二段。\n第三段。")
+        app.redo_edit()
+        self.assertIn(last, body.mark_names())
+        self.assertEqual(body.get("1.0", "end-1c"), split)
+        newline = app.doc.text.index("\n")
+        body.delete(body.display(newline), body.display(newline + 1))
+        self.assertIn(last, body.mark_names())
+        rendered = body.get("1.0", "end-1c")
+        app.redraw()
+        self.assertEqual(body.get("1.0", "end-1c"), rendered)
 
     def test_reanchor_keeps_original_context_until_user_confirms(self):
         app, body = self.editor, self.body
@@ -1108,7 +1308,7 @@ class EditorTests(unittest.TestCase):
         window, picker, _ = open_dialog()
         select(picker, 1)
         actions = window.winfo_children()[1].winfo_children()[0].winfo_children()[2]
-        next(w for w in actions.winfo_children() if w.cget("text") == "使用当前版本").invoke()
+        next(w for w in actions.winfo_children() if w.cget("text") == "使用所选版本").invoke()
         self.assertEqual((item.author, item.timestamp, item.proposal), (second.author, second.timestamp, second.proposal))
         self.assertIs(item.draft, second.draft)
         self.assertEqual(versions_of(item), original)
@@ -1144,7 +1344,7 @@ class EditorTests(unittest.TestCase):
             return popup.call_args.args[0]
 
         menu = context()
-        self.assertEqual(menu.entrycget("使用当前版本", "state"), "disabled")
+        self.assertEqual(menu.entrycget("沿用显示版本", "state"), "disabled")
         self.assertEqual(menu.entrycget("使用最新版本", "state"), "disabled")
         menu.invoke("全局使用最新版本")
         self.assertEqual(item.author, "林舟")
@@ -1300,6 +1500,9 @@ class EditorTests(unittest.TestCase):
                 app.apply_current(item.id)
             self.assertTrue(doc.text.startswith(chosen.proposal, item.start))
             self.assertIsNotNone(doc.get(selected_child))
+            checkpoint = Document.load(next(app.recovery.checkpoints.glob("*.ireview")))
+            self.assertEqual(len(versions_of(checkpoint.get(item.id))), 3)
+            self.assertEqual(checkpoint.get(item.id).draft.reviews[0].id, selected_child)
             doc.save(path)
             reopened = Document.load(path)
             used = find_versions(reopened, "许宁")[0]

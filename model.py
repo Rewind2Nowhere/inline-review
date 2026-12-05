@@ -141,6 +141,7 @@ class ArchivedReview:
     review_context: str | None = None
     active_version: int | None = None
     applied_version: int | None = None
+    word_unanchored: bool = False
 
 
 @dataclass
@@ -348,6 +349,8 @@ class Document:
         def record(review):
             row = with_draft(review)
             row.pop("legacy_parent", None)
+            if row.get("word_unanchored") is False:
+                row.pop("word_unanchored")
             row["versions"] = [with_draft(version) for version in review.versions]
             return row
         return {
@@ -434,7 +437,8 @@ class Document:
 
         for row in history:
             if (not valid_string(row.get("excerpt")) or row.get("reason") not in
-                    ("applied", "covered", "anchor-edited", "dismissed")):
+                    ("applied", "covered", "anchor-edited", "dismissed")
+                    or type(row.get("word_unanchored", False)) is not bool):
                 raise ValueError("项目中的归档记录无效。")
             applied_version = row.get("applied_version")
             if applied_version is not None and (type(applied_version) is not int or applied_version < 1
@@ -443,7 +447,8 @@ class Document:
             doc.archive.append(ArchivedReview(row["id"], row["parent_id"], row["excerpt"],
                                                row["note"], row["proposal"], row["delete_empty"], row["reason"],
                                                draft_for(row), row.get("needs_review", False),
-                                               applied_version=applied_version, **revision_info(row)))
+                                               applied_version=applied_version,
+                                               word_unanchored=row.get("word_unanchored", False), **revision_info(row)))
         return doc
 
     def save(self, path):

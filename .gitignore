@@ -5,4 +5,5 @@ __pycache__/
 /用户设置.json
 /版本设置.json
 *.ireview
+*.ireview.bak
 !/示例.ireview
