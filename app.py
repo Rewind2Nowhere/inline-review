@@ -46,6 +46,7 @@ REASONS = {"applied": "已应用", "covered": "随外层替换归档",
            "anchor-edited": "锚点被正文编辑移除", "dismissed": "已归档"}
 FILE_TYPES = [("行间批注项目", "*.ireview"), ("纯文本", "*.txt"), ("Markdown", "*.md")]
 WORD_FILE_TYPE = ("Word 文档", "*.docx")
+BODY_GAP = 2
 
 
 def style_latin(widget, index, value, tag):
@@ -62,8 +63,44 @@ def measure_mixed(value, chinese, latin):
     return width + chinese.measure(value[end:])
 
 
-def line_spacing_options(extra):
-    return {"spacing1": 2, "spacing2": extra, "spacing3": 3 + extra}
+def line_spacing_options(gap):
+    # Tk puts the odd pixel of spacing2 above a wrapped row.
+    return {"spacing1": (gap + 1) // 2, "spacing2": gap, "spacing3": gap // 2}
+
+
+def space_body_rows(widget, first, last, fonts, extra):
+    """Give body rows a common height while retaining both selected fonts."""
+    metrics = [(font.metrics("ascent"), font.metrics("descent")) for font in fonts]
+    target = max(ascent for ascent, _ in metrics) + max(descent for _, descent in metrics)
+    chinese_gap = BODY_GAP + extra + target - sum(metrics[0])
+    gaps = defaultdict(list)
+    first, last = widget.index(first), widget.index(last)
+    start_line = int(first.split(".")[0])
+    plain_start = first
+    for line, paragraph in enumerate(widget.get(first, last).split("\n"), start=start_line):
+        if not LATIN.search(paragraph):
+            continue
+        index = f"{line}.0"
+        if plain_start != index:
+            gaps[chinese_gap].extend((plain_start, index))
+        plain_start = f"{line + 1}.0"
+        while int(index.split(".")[0]) == line and widget.compare(index, "<=", last):
+            stop = widget.index(f"{index} +1 display lines display linestart")
+            if widget.compare(stop, "<=", index):
+                stop = widget.index("end")
+            value = widget.get(index, stop)
+            latin = sum(match.end() - match.start() for match in LATIN.finditer(value))
+            height = sum(metrics[0]) if not latin else (sum(metrics[1]) if latin == len(value) else target)
+            gaps[BODY_GAP + extra + target - height].extend((index, f"{index} +1 chars"))
+            index = stop
+            if widget.compare(index, "==", "end"):
+                break
+    if widget.compare(plain_start, "<=", last):
+        gaps[chinese_gap].extend((plain_start, f"{last} +1 chars"))
+    for gap, ranges in gaps.items():
+        tag = f"body_spacing_{gap}"
+        widget.tag_configure(tag, **line_spacing_options(gap))
+        widget.tag_add(tag, *ranges)
 
 
 @dataclass
@@ -91,7 +128,7 @@ class Body(tk.Text):
                          bg=PAPER, fg=INK, insertbackground=ACCENT,
                          selectbackground="#e2c69a", selectforeground=INK,
                          inactiveselectbackground="#ead6b2", exportselection=False,
-                         font=app.writing_fonts[15][0], **line_spacing_options(app.type_layout["line_spacing"]))
+                         font=app.writing_fonts[15][0], **line_spacing_options(BODY_GAP + app.type_layout["line_spacing"]))
         self.app = app
         self.slots = []
         self.slot_artifacts = {}
@@ -226,6 +263,7 @@ class Body(tk.Text):
         text = self.app.doc.text
         self.raw("insert", "1.0", text)
         style_latin(self, "1.0", text, "latin_body")
+        self.space_rows()
         self.layout_width = self.winfo_width()
         self.preview_serial = 0
         self.insert_previews(self.app.doc.tree())
@@ -240,6 +278,9 @@ class Body(tk.Text):
     def preview_name(self, prefix):
         self.preview_serial += 1
         return f"{prefix}_{self.preview_serial}"
+
+    def space_rows(self, first="1.0", last="end-1c"):
+        space_body_rows(self, first, last, self.app.writing_fonts[15], self.app.type_layout["line_spacing"])
 
     def insert_previews(self, reviews):
         text = self.app.doc.text
@@ -293,6 +334,7 @@ class Body(tk.Text):
         text = self.app.doc.text[left:right]
         self.raw("replace", begin, end, text, ())
         style_latin(self, begin, text, "latin_body")
+        self.space_rows(begin, self.display(right, "left"))
         reviews = [row for row in self.app.doc.tree() if left <= row[0].start < row[0].end <= right]
         self.insert_previews(reviews)
         for review, parent, _ in reviews:
@@ -454,7 +496,7 @@ class Body(tk.Text):
             self.render_preview_row(at, child, block_tags, run_marks)
 
     def resize_rows(self, event):
-        if event.width == self.layout_width or not self.app.doc.reviews:
+        if event.width == self.layout_width or not self.app.doc.text:
             return
         if self.resize_job is not None:
             self.after_cancel(self.resize_job)
@@ -944,7 +986,7 @@ class Editor:
         preview_frame.pack_propagate(False)
         preview = tk.Text(preview_frame, wrap="char", bg=PAPER, fg=INK,
                           font=preview_fonts["body_size"][0], padx=12, pady=10, relief="flat", exportselection=False,
-                          **line_spacing_options(self.type_layout["line_spacing"]))
+                          **line_spacing_options(BODY_GAP + self.type_layout["line_spacing"]))
         scroll = ttk.Scrollbar(preview_frame, orient="vertical", command=preview.yview)
         scroll.pack(side="right", fill="y")
         preview.configure(yscrollcommand=scroll.set)
@@ -960,6 +1002,15 @@ class Editor:
         for index, line in enumerate(sample.splitlines(), start=1):
             style_latin(preview, f"{index}.0", line, "latin_annotation" if index in (2, 3) else "latin_body")
         preview.configure(state="disabled")
+
+        def space_preview(extra):
+            for tag in preview.tag_names():
+                if tag.startswith("body_spacing_"):
+                    preview.tag_remove(tag, "1.0", "end")
+            space_body_rows(preview, "1.0", "1.end", preview_fonts["body_size"], extra)
+            space_body_rows(preview, "4.0", "end-1c", preview_fonts["body_size"], extra)
+
+        preview.bind("<Configure>", lambda _event: space_preview(int(preview.cget("spacing2")) - BODY_GAP))
 
         def read_layout():
             result = {}
@@ -980,7 +1031,8 @@ class Editor:
                     if key in layout:
                         writing_font.configure(size=layout[key])
             if "line_spacing" in layout:
-                preview.configure(**line_spacing_options(layout["line_spacing"]))
+                preview.configure(**line_spacing_options(BODY_GAP + layout["line_spacing"]))
+                space_preview(layout["line_spacing"])
 
         def reset_fonts():
             for value, default in zip(choices, self.default_fonts):
@@ -1006,7 +1058,7 @@ class Editor:
             for role, font_pair in self.writing_fonts.items():
                 for writing_font, family in zip(font_pair, selected):
                     writing_font.configure(family=family, size=sizes[role])
-            self.body.configure(**line_spacing_options(layout["line_spacing"]))
+            self.body.configure(**line_spacing_options(BODY_GAP + layout["line_spacing"]))
             window.destroy()
             self.redraw()
             self.body.focus_set()
@@ -1194,6 +1246,10 @@ class Editor:
             self.body.tag_remove("sel", "1.0", "end")
             self.body.tag_remove("latin_body", "1.0", "end")
             style_latin(self.body, "1.0", self.doc.text, "latin_body")
+            for tag in self.body.tag_names():
+                if tag.startswith("body_spacing_"):
+                    self.body.tag_remove(tag, "1.0", "end")
+            self.body.space_rows()
             self.body.mark_set("insert", self.body.display(start + len(content)))
             self.body.paint_reviews()
             self.body.see("insert")

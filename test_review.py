@@ -761,7 +761,7 @@ class EditorTests(unittest.TestCase):
                 preview = next(w for w in frame.winfo_children() if isinstance(w, tk.Text))
                 self.assertEqual(nametofont(preview.cget("font"), root=self.root).cget("size"), 20)
                 self.assertEqual(nametofont(preview.tag_cget("note", "font"), root=self.root).cget("size"), 12)
-                self.assertEqual(int(preview.cget("spacing2")), 8)
+                self.assertEqual(int(preview.cget("spacing2")), 10)
                 self.assertEqual(app.writing_fonts[15][0].cget("size"), 15)
                 actions = pane.winfo_children()[-1]
                 next(w for w in actions.winfo_children() if w.cget("text") == "保存设置").invoke()
@@ -773,10 +773,47 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(reopened.type_layout, {"body_size": 20, "annotation_size": 12, "line_spacing": 8})
                 self.assertEqual(reopened.writing_fonts[15][0].cget("size"), 20)
                 self.assertEqual(reopened.writing_fonts[11][0].cget("size"), 12)
-                self.assertEqual(int(reopened.body.cget("spacing2")), 8)
+                self.assertEqual(int(reopened.body.cget("spacing2")), 10)
             path = Path(folder, "文稿.ireview")
             doc.save(path)
             self.assertEqual(Document.load(path).serialize(), doc.serialize())
+
+    def test_body_spacing_matches_across_wraps_and_font_runs(self):
+        app, body = self.editor, self.body
+        self.root.geometry("700x740")
+        self.root.update()
+        text = ("纯中文一行会折行。" * 7 + "\n" +
+                "English letters wrap across this line. " * 3 + "\n" +
+                "中英混排 Mixed writing\n末行")
+        doc = Document(text)
+        item = doc.add(text.index("中英"), text.index("中英") + 2)
+        item.note = "行间批注保持紧凑"
+        wrapped = doc.add(6, 42)
+        wrapped.note = "横跨折行的下划线"
+        app.set_document(doc)
+        self.root.update()
+
+        def rows():
+            indexes = []
+            index = body.index("1.0")
+            while body.compare(index, "<", "end-1c"):
+                if not any(tag.startswith("preview_row_") for tag in body.tag_names(index)):
+                    indexes.append(body.dlineinfo(index)[3])
+                next_index = body.index(f"{index} +1 display lines display linestart")
+                if body.compare(next_index, "<=", index):
+                    break
+                index = next_index
+            return indexes
+
+        open_rows = rows()
+        self.assertGreater(len(open_rows), text.count("\n") + 1)
+        app.set_review_visibility("collapsed")
+        self.root.update()
+        self.assertEqual(rows(), open_rows)
+        self.assertEqual(len(set(open_rows)), 1)
+        body.insert("1.0", "Latin text ")
+        self.root.update()
+        self.assertEqual(len(set(rows())), 1)
 
     def test_toolbar_targets_caret_in_review_text_only(self):
         app, body = self.editor, self.body
